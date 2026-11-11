@@ -500,7 +500,8 @@ static UIColor *AvgColor(UIImage *img) {
 
 typedef NS_ENUM(NSInteger, IconType) {
     IconHome, IconSearch, IconLibrary, IconImport, IconRewind, IconForward,
-    IconPause, IconPlay, IconHeart, IconHeartFill, IconChevUp, IconChevDown
+    IconPause, IconPlay, IconHeart, IconHeartFill, IconChevUp, IconChevDown,
+    IconChevRight, IconDice, IconLogo, IconDots
 };
 
 @interface IconView : UIView
@@ -643,6 +644,39 @@ typedef NS_ENUM(NSInteger, IconType) {
             [p stroke];
             break;
         }
+        case IconChevRight: {
+            [p moveToPoint:CGPointMake(x + w * 0.3, y + h * 0.1)];
+            [p addLineToPoint:CGPointMake(x + w * 0.7, y + h / 2)];
+            [p addLineToPoint:CGPointMake(x + w * 0.3, y + h * 0.9)];
+            [p stroke];
+            break;
+        }
+        case IconDots: {
+            CGFloat r = w * 0.09;
+            for (int i = 0; i < 3; i++) {
+                [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(x + w * (0.15 + 0.35 * i) - r, y + h / 2 - r, r * 2, r * 2)] fill];
+            }
+            break;
+        }
+        case IconDice: {
+            [[UIBezierPath bezierPathWithRoundedRect:b cornerRadius:w * 0.3] fill];
+            [[UIColor colorWithWhite:0.25 alpha:1] setFill];
+            CGFloat r = w * 0.075;
+            CGFloat px[4] = {0.3, 0.7, 0.3, 0.7}, py[4] = {0.3, 0.3, 0.7, 0.7};
+            for (int i = 0; i < 4; i++) {
+                [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(x + w * px[i] - r, y + h * py[i] - r, r * 2, r * 2)] fill];
+            }
+            break;
+        }
+        case IconLogo: {
+            [p moveToPoint:CGPointMake(x + w * 0.2, y + h * 0.1)];
+            [p addLineToPoint:CGPointMake(x + w * 0.95, y + h * 0.5)];
+            [p addLineToPoint:CGPointMake(x + w * 0.2, y + h * 0.9)];
+            [p closePath];
+            p.lineWidth = w * 0.13;
+            [p stroke];
+            break;
+        }
     }
 }
 @end
@@ -742,7 +776,7 @@ static __weak RootVC *gRoot;
     UIVisualEffectView *blur;
     UIImageView *thumb;
     UILabel *titleL, *artistL;
-    UIButton *playB;
+    UIButton *playB, *nextB;
 }
 - (instancetype)initWithFrame:(CGRect)f {
     self = [super initWithFrame:f];
@@ -760,12 +794,14 @@ static __weak RootVC *gRoot;
     artistL = [UILabel new]; artistL.font = [UIFont systemFontOfSize:12]; artistL.textColor = WHITEA(0.6);
     [self addSubview:titleL]; [self addSubview:artistL];
     playB = IconBtn(self, IconPause, self, @selector(toggle));
+    nextB = IconBtn(self, IconForward, self, @selector(skip));
     [self addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(open)]];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(refresh) name:kTrack object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(refresh) name:kPlay object:nil];
     return self;
 }
 - (void)toggle { [[Engine shared] togglePlay]; }
+- (void)skip { [[Engine shared] next]; }
 - (void)open { [gRoot showPlayer]; }
 - (void)refresh {
     Engine *e = [Engine shared];
@@ -780,32 +816,48 @@ static __weak RootVC *gRoot;
     CGFloat W = self.bounds.size.width, H = self.bounds.size.height;
     blur.frame = self.bounds;
     thumb.frame = CGRectMake(8, 8, H - 16, H - 16);
-    titleL.frame = CGRectMake(H, 10, W - H - 60, 20);
-    artistL.frame = CGRectMake(H, 30, W - H - 60, 16);
-    PlaceBtn(playB, CGRectMake(W - 54, 0, 50, H), 14);
+    titleL.frame = CGRectMake(H, 10, W - H - 108, 20);
+    artistL.frame = CGRectMake(H, 30, W - H - 108, 16);
+    PlaceBtn(playB, CGRectMake(W - 104, 0, 50, H), 14);
+    PlaceBtn(nextB, CGRectMake(W - 54, 0, 50, H), 14);
 }
 @end
 
+static BOOL SameTracks(NSArray<Track *> *a, NSArray<Track *> *b) {
+    if (a.count != b.count) return NO;
+    for (NSUInteger i = 0; i < a.count; i++) {
+        if (![a[i].rel isEqualToString:b[i].rel] || ![a[i].title isEqualToString:b[i].title] || ![a[i].artist isEqualToString:b[i].artist]) return NO;
+    }
+    return YES;
+}
+
 #pragma mark - shelf (horizontal card list)
+
+static const CGFloat kCard = 132;
+static const CGFloat kShelfH = 214;
+static const CGFloat kRankH = 228;
 
 @interface CardCell : UICollectionViewCell
 @property (nonatomic, strong) UIImageView *img;
-@property (nonatomic, strong) UILabel *t, *s;
+@property (nonatomic, strong) UILabel *t, *s, *ph;
 @property (nonatomic, copy) NSString *rel;
 @end
 @implementation CardCell
 - (instancetype)initWithFrame:(CGRect)f {
     self = [super initWithFrame:f];
-    _img = [[UIImageView alloc] initWithFrame:CGRectMake(0, 0, 150, 150)];
+    _img = [[UIImageView alloc] initWithFrame:CGRectMake(0, 0, kCard, kCard)];
     _img.contentMode = UIViewContentModeScaleAspectFill;
     _img.clipsToBounds = YES;
-    _img.layer.cornerRadius = 20;
-    _img.backgroundColor = WHITEA(0.12);
+    _img.layer.cornerRadius = 26;
+    _img.backgroundColor = WHITEA(0.1);
     [self.contentView addSubview:_img];
-    _t = [[UILabel alloc] initWithFrame:CGRectMake(2, 156, 146, 20)];
-    _t.font = [UIFont boldSystemFontOfSize:16]; _t.textColor = [UIColor whiteColor];
-    _s = [[UILabel alloc] initWithFrame:CGRectMake(2, 175, 146, 16)];
-    _s.font = [UIFont systemFontOfSize:13]; _s.textColor = WHITEA(0.55);
+    _ph = [[UILabel alloc] initWithFrame:_img.bounds];
+    _ph.text = @"\u266A"; _ph.font = [UIFont systemFontOfSize:44]; _ph.textAlignment = NSTextAlignmentCenter; _ph.textColor = WHITEA(0.3);
+    [_img addSubview:_ph];
+    _t = [[UILabel alloc] initWithFrame:CGRectMake(2, kCard + 7, kCard - 4, 18)];
+    _t.font = [UIFont boldSystemFontOfSize:14]; _t.textColor = [UIColor whiteColor];
+    _s = [[UILabel alloc] initWithFrame:CGRectMake(2, kCard + 25, kCard - 4, 15)];
+    _s.font = [UIFont systemFontOfSize:12]; _s.textColor = WHITEA(0.5);
     [self.contentView addSubview:_t]; [self.contentView addSubview:_s];
     return self;
 }
@@ -819,17 +871,21 @@ static __weak RootVC *gRoot;
 
 @implementation ShelfView {
     UILabel *head;
+    IconView *chev;
     UICollectionView *cv;
 }
 - (instancetype)initWithTitle:(NSString *)t {
     self = [super initWithFrame:CGRectZero];
     head = [UILabel new];
-    head.text = t; head.font = [UIFont boldSystemFontOfSize:22]; head.textColor = [UIColor whiteColor];
+    head.text = t; head.font = [UIFont boldSystemFontOfSize:19]; head.textColor = [UIColor whiteColor];
     [self addSubview:head];
+    chev = [IconView icon:IconChevRight];
+    chev.color = WHITEA(0.7);
+    [self addSubview:chev];
     UICollectionViewFlowLayout *fl = [UICollectionViewFlowLayout new];
     fl.scrollDirection = UICollectionViewScrollDirectionHorizontal;
-    fl.itemSize = CGSizeMake(150, 192);
-    fl.minimumLineSpacing = 16;
+    fl.itemSize = CGSizeMake(kCard, kCard + 42);
+    fl.minimumLineSpacing = 14;
     fl.sectionInset = UIEdgeInsetsMake(0, 24, 0, 24);
     cv = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:fl];
     cv.backgroundColor = [UIColor clearColor];
@@ -839,11 +895,13 @@ static __weak RootVC *gRoot;
     [self addSubview:cv];
     return self;
 }
-- (void)setItems:(NSArray<Track *> *)items { _items = [items copy]; [cv reloadData]; }
+- (void)setItems:(NSArray<Track *> *)items { if (SameTracks(_items, items)) return; _items = [items copy]; [cv reloadData]; }
 - (void)layoutSubviews {
     [super layoutSubviews];
-    head.frame = CGRectMake(24, 0, self.bounds.size.width - 48, 28);
-    cv.frame = CGRectMake(0, 38, self.bounds.size.width, 196);
+    CGFloat hw = ceil([head.text sizeWithAttributes:@{NSFontAttributeName: head.font}].width);
+    head.frame = CGRectMake(24, 0, hw + 2, 26);
+    chev.frame = CGRectMake(24 + hw + 8, 5, 16, 16);
+    cv.frame = CGRectMake(0, 38, self.bounds.size.width, kCard + 44);
 }
 - (NSInteger)collectionView:(UICollectionView *)c numberOfItemsInSection:(NSInteger)s { return _items.count; }
 - (UICollectionViewCell *)collectionView:(UICollectionView *)c cellForItemAtIndexPath:(NSIndexPath *)ip {
@@ -853,8 +911,9 @@ static __weak RootVC *gRoot;
     cell.s.text = tr.artist.length ? tr.artist : @"Unknown artist";
     cell.rel = tr.rel;
     cell.img.image = nil;
+    cell.ph.hidden = NO;
     [[Engine shared] artForPath:tr.path maxDim:300 done:^(UIImage *i) {
-        if ([cell.rel isEqualToString:tr.rel]) cell.img.image = i;
+        if ([cell.rel isEqualToString:tr.rel]) { cell.img.image = i; cell.ph.hidden = (i != nil); }
     }];
     return cell;
 }
@@ -863,61 +922,235 @@ static __weak RootVC *gRoot;
 }
 @end
 
+#pragma mark - numbered list (Most Played)
+
+@interface RankShelf : UIView
+@property (nonatomic, copy) NSArray<Track *> *items;
+@property (nonatomic, copy) void (^onTap)(Track *);
+@property (nonatomic, copy) void (^onMore)(Track *);
+- (instancetype)initWithTitle:(NSString *)t;
+@end
+
+@implementation RankShelf {
+    UILabel *head;
+    IconView *chev;
+    UIScrollView *sc;
+    CGFloat lastW;
+}
+- (instancetype)initWithTitle:(NSString *)t {
+    self = [super initWithFrame:CGRectZero];
+    head = [UILabel new];
+    head.text = t; head.font = [UIFont boldSystemFontOfSize:19]; head.textColor = [UIColor whiteColor];
+    [self addSubview:head];
+    chev = [IconView icon:IconChevRight];
+    chev.color = WHITEA(0.7);
+    [self addSubview:chev];
+    sc = [UIScrollView new];
+    sc.pagingEnabled = YES;
+    sc.clipsToBounds = NO;
+    sc.showsHorizontalScrollIndicator = NO;
+    [self addSubview:sc];
+    return self;
+}
+- (void)setItems:(NSArray<Track *> *)items { if (SameTracks(_items, items)) return; _items = [items copy]; [self rebuild]; }
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat W = self.bounds.size.width;
+    CGFloat hw = ceil([head.text sizeWithAttributes:@{NSFontAttributeName: head.font}].width);
+    head.frame = CGRectMake(24, 0, hw + 2, 26);
+    chev.frame = CGRectMake(24 + hw + 8, 5, 16, 16);
+    sc.frame = CGRectMake(0, 40, W - 36, 3 * 62);
+    if (W != lastW) { lastW = W; [self rebuild]; }
+}
+- (void)rebuild {
+    for (UIView *v in [sc.subviews copy]) [v removeFromSuperview];
+    CGFloat colW = self.bounds.size.width - 36;
+    if (colW < 120) return;
+    NSInteger cols = (_items.count + 2) / 3;
+    sc.contentSize = CGSizeMake(colW * MAX(cols, 1), 3 * 62);
+    for (NSInteger i = 0; i < (NSInteger)_items.count; i++) {
+        Track *t = _items[i];
+        CGFloat x = (i / 3) * colW, y = (i % 3) * 62;
+        UIButton *row = [UIButton buttonWithType:UIButtonTypeCustom];
+        row.frame = CGRectMake(x, y, colW - 30, 62);
+        row.tag = i;
+        [row addTarget:self action:@selector(rowTap:) forControlEvents:UIControlEventTouchUpInside];
+        [sc addSubview:row];
+        UILabel *n = [[UILabel alloc] initWithFrame:CGRectMake(24, 0, 28, 62)];
+        n.text = [NSString stringWithFormat:@"%ld", (long)(i + 1)];
+        n.font = [UIFont systemFontOfSize:20 weight:UIFontWeightMedium];
+        n.textColor = [UIColor whiteColor];
+        n.userInteractionEnabled = NO;
+        [row addSubview:n];
+        UIImageView *th = [[UIImageView alloc] initWithFrame:CGRectMake(56, 8, 46, 46)];
+        th.contentMode = UIViewContentModeScaleAspectFill;
+        th.clipsToBounds = YES;
+        th.layer.cornerRadius = 9;
+        th.backgroundColor = WHITEA(0.12);
+        th.userInteractionEnabled = NO;
+        [row addSubview:th];
+        [[Engine shared] artForPath:t.path maxDim:120 done:^(UIImage *img) { th.image = img; }];
+        UILabel *tl = [[UILabel alloc] initWithFrame:CGRectMake(114, 12, colW - 114 - 56, 20)];
+        tl.text = t.title; tl.font = [UIFont boldSystemFontOfSize:16]; tl.textColor = [UIColor whiteColor];
+        tl.userInteractionEnabled = NO;
+        [row addSubview:tl];
+        UILabel *al = [[UILabel alloc] initWithFrame:CGRectMake(114, 33, colW - 114 - 56, 16)];
+        al.text = t.artist.length ? t.artist : @"Unknown artist"; al.font = [UIFont systemFontOfSize:13]; al.textColor = WHITEA(0.5);
+        al.userInteractionEnabled = NO;
+        [row addSubview:al];
+        UIButton *m = IconBtn(sc, IconDots, self, @selector(moreTap:));
+        m.tag = i;
+        m.backgroundColor = WHITEA(0.12);
+        m.layer.cornerRadius = 17;
+        PlaceBtn(m, CGRectMake(x + colW - 56, y + 13, 34, 34), 8);
+    }
+}
+- (void)rowTap:(UIButton *)b { if (b.tag < (NSInteger)_items.count && self.onTap) self.onTap(_items[b.tag]); }
+- (void)moreTap:(UIButton *)b { if (b.tag < (NSInteger)_items.count && self.onMore) self.onMore(_items[b.tag]); }
+@end
+
 #pragma mark - Home
 
-@interface HomeVC : UIViewController
+@interface HomeVC : UIViewController <UIScrollViewDelegate>
 @end
 
 @implementation HomeVC {
-    UIScrollView *sv;
-    UIImageView *hero;
-    UIView *dim, *fade;
+    UIScrollView *sv, *pager;
+    UIView *heroBox, *contPage, *gachaPage, *fade, *dim;
+    UIImageView *bgImg, *artV;
+    UIVisualEffectView *bgBlur;
     CAGradientLayer *grad;
-    UILabel *contL, *titleL, *emptyL;
-    UIButton *playBtn;
-    ShelfView *recentShelf, *mostShelf;
+    UILabel *contL, *titleL, *emptyL, *artPh, *gSmall, *gTitle;
+    UIButton *playBtn, *rollBtn;
+    IconView *logo, *gIcon;
+    UIPageControl *pc;
+    NSArray<UIImageView *> *tiles;
+    ShelfView *recentShelf;
+    RankShelf *mostShelf;
+    NSTimer *rollTimer;
+    NSInteger rollN, lastCount;
+    BOOL rolling;
+    Track *pick;
+    UIImage *lastCover;
 }
+
+- (UILabel *)label:(CGFloat)sz bold:(BOOL)b color:(UIColor *)c in:(UIView *)p {
+    UILabel *l = [UILabel new];
+    l.font = b ? [UIFont boldSystemFontOfSize:sz] : [UIFont systemFontOfSize:sz];
+    l.textColor = c;
+    [p addSubview:l];
+    return l;
+}
+
+- (UIButton *)pill:(NSString *)t icon:(IconType)ic width:(CGFloat)w action:(SEL)a {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    b.frame = CGRectMake(0, 0, w, 38);
+    b.backgroundColor = WHITEA(0.28);
+    b.layer.cornerRadius = 19;
+    [b setTitle:t forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+    b.titleEdgeInsets = UIEdgeInsetsMake(0, 28, 0, 0);
+    IconView *iv = [IconView icon:ic];
+    iv.frame = CGRectMake(14, 9, 20, 20);
+    [b addSubview:iv];
+    [b addTarget:self action:a forControlEvents:UIControlEventTouchUpInside];
+    return b;
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor blackColor];
+    lastCount = -1;
+
     sv = [UIScrollView new];
     sv.alwaysBounceVertical = YES;
     sv.showsVerticalScrollIndicator = NO;
+    sv.delegate = self;
     [self.view addSubview:sv];
-    hero = [UIImageView new];
-    hero.contentMode = UIViewContentModeScaleAspectFill;
-    hero.clipsToBounds = YES;
-    hero.backgroundColor = [UIColor colorWithRed:0.2 green:0.1 blue:0.15 alpha:1];
-    [sv addSubview:hero];
-    dim = [UIView new]; dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.35];
-    [sv addSubview:dim];
+
+    heroBox = [UIView new];
+    [sv addSubview:heroBox];
+    bgImg = [UIImageView new];
+    bgImg.contentMode = UIViewContentModeScaleAspectFill;
+    bgImg.clipsToBounds = YES;
+    bgImg.backgroundColor = [UIColor colorWithRed:0.14 green:0.1 blue:0.13 alpha:1];
+    [heroBox addSubview:bgImg];
+    bgBlur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleDark]];
+    bgBlur.alpha = 0.55;
+    [heroBox addSubview:bgBlur];
+    dim = [UIView new]; dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.25];
+    [heroBox addSubview:dim];
     fade = [UIView new];
+    fade.userInteractionEnabled = NO;
     grad = [CAGradientLayer layer];
     grad.colors = @[(id)[UIColor colorWithWhite:0 alpha:0].CGColor, (id)[UIColor blackColor].CGColor];
     [fade.layer addSublayer:grad];
-    [sv addSubview:fade];
+    [heroBox addSubview:fade];
 
-    contL = [UILabel new]; contL.text = @"Continue"; contL.font = [UIFont boldSystemFontOfSize:17]; contL.textColor = WHITEA(0.6);
-    titleL = [UILabel new]; titleL.font = [UIFont boldSystemFontOfSize:30]; titleL.textColor = [UIColor whiteColor];
+    pager = [UIScrollView new];
+    pager.pagingEnabled = YES;
+    pager.showsHorizontalScrollIndicator = NO;
+    pager.bounces = NO;
+    pager.delegate = self;
+    [heroBox addSubview:pager];
+    contPage = [UIView new]; gachaPage = [UIView new];
+    [pager addSubview:contPage]; [pager addSubview:gachaPage];
+
+    // page 1: continue
+    artV = [UIImageView new];
+    artV.contentMode = UIViewContentModeScaleAspectFill;
+    artV.clipsToBounds = YES;
+    artV.layer.cornerRadius = 8;
+    artV.backgroundColor = WHITEA(0.1);
+    [contPage addSubview:artV];
+    artPh = [UILabel new];
+    artPh.text = @"\u266A"; artPh.font = [UIFont systemFontOfSize:64]; artPh.textAlignment = NSTextAlignmentCenter; artPh.textColor = WHITEA(0.3);
+    [artV addSubview:artPh];
+    contL = [self label:15 bold:YES color:WHITEA(0.6) in:contPage];
+    contL.text = @"Continue";
+    titleL = [self label:26 bold:YES color:[UIColor whiteColor] in:contPage];
     titleL.adjustsFontSizeToFitWidth = YES; titleL.minimumScaleFactor = 0.6;
-    [sv addSubview:contL]; [sv addSubview:titleL];
+    playBtn = [self pill:@"Play" icon:IconPlay width:104 action:@selector(playTap)];
+    [contPage addSubview:playBtn];
 
-    playBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-    playBtn.backgroundColor = WHITEA(0.28);
-    playBtn.layer.cornerRadius = 24;
-    [playBtn setTitle:@"Play" forState:UIControlStateNormal];
-    playBtn.titleLabel.font = [UIFont boldSystemFontOfSize:20];
-    playBtn.titleEdgeInsets = UIEdgeInsetsMake(0, 30, 0, 0);
-    IconView *pi = [IconView icon:IconPlay];
-    pi.frame = CGRectMake(22, 14, 20, 20);
-    [playBtn addSubview:pi];
-    [playBtn addTarget:self action:@selector(playTap) forControlEvents:UIControlEventTouchUpInside];
-    [sv addSubview:playBtn];
+    // page 2: random plays (gacha)
+    NSMutableArray *ts = [NSMutableArray new];
+    for (int i = 0; i < 3; i++) {
+        UIImageView *t = [UIImageView new];
+        t.contentMode = UIViewContentModeScaleAspectFill;
+        t.clipsToBounds = YES;
+        t.layer.cornerRadius = 28;
+        t.backgroundColor = WHITEA(0.14);
+        [gachaPage addSubview:t];
+        [ts addObject:t];
+    }
+    tiles = ts;
+    gIcon = [IconView icon:IconPlay];
+    gIcon.color = [UIColor colorWithRed:0.97 green:0.52 blue:0.52 alpha:1];
+    [gachaPage addSubview:gIcon];
+    gSmall = [self label:15 bold:YES color:WHITEA(0.6) in:gachaPage];
+    gSmall.text = @"Gacha here!";
+    gTitle = [self label:26 bold:YES color:[UIColor whiteColor] in:gachaPage];
+    gTitle.text = @"Random plays";
+    rollBtn = [self pill:@"roll!!" icon:IconDice width:116 action:@selector(roll)];
+    [gachaPage addSubview:rollBtn];
+
+    pc = [UIPageControl new];
+    pc.numberOfPages = 2;
+    pc.pageIndicatorTintColor = WHITEA(0.3);
+    pc.currentPageIndicatorTintColor = [UIColor whiteColor];
+    pc.userInteractionEnabled = NO;
+    [heroBox addSubview:pc];
+
+    logo = [IconView icon:IconLogo];
+    [self.view addSubview:logo];
 
     recentShelf = [[ShelfView alloc] initWithTitle:@"Recently Played"];
-    mostShelf = [[ShelfView alloc] initWithTitle:@"Most Played"];
-    void (^tap)(Track *) = ^(Track *t) { [[Engine shared] playTrack:t]; };
-    recentShelf.onTap = tap; mostShelf.onTap = tap;
+    mostShelf = [[RankShelf alloc] initWithTitle:@"Most Played"];
+    recentShelf.onTap = ^(Track *t) { [[Engine shared] playTrack:t]; };
+    mostShelf.onTap = ^(Track *t) { [[Engine shared] playTrack:t]; };
+    __weak HomeVC *ws = self;
+    mostShelf.onMore = ^(Track *t) { [ws more:t]; };
     [sv addSubview:recentShelf]; [sv addSubview:mostShelf];
 
     emptyL = [UILabel new];
@@ -928,49 +1161,168 @@ static __weak RootVC *gRoot;
     emptyL.text = @"Your library is empty.\nOpen the Import tab to add songs.";
     [sv addSubview:emptyL];
 
-    for (NSString *n in @[kTrack, kLib])
+    for (NSString *n in @[kTrack, kLib, kPlay])
         [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(refresh) name:n object:nil];
     [self refresh];
 }
+
+- (void)setTile:(UIImageView *)tile track:(Track *)t {
+    NSInteger token = ++tile.tag;
+    if (!t) { tile.image = nil; return; }
+    [[Engine shared] artForPath:t.path maxDim:320 done:^(UIImage *i) {
+        if (tile.tag == token) tile.image = i;
+    }];
+}
+
+- (Track *)randomTrack:(Track *)avoid {
+    NSArray<Track *> *all = [Engine shared].tracks;
+    if (!all.count) return nil;
+    if (all.count == 1) return all[0];
+    Track *t;
+    do { t = all[arc4random_uniform((uint32_t)all.count)]; } while (avoid && [t.rel isEqualToString:avoid.rel]);
+    return t;
+}
+
+- (void)refresh {
+    Engine *e = [Engine shared];
+    Track *t = [e current];
+    BOOL has = e.tracks.count > 0;
+    pager.hidden = !has; pc.hidden = !has;
+    emptyL.hidden = has;
+    contL.text = e.isPlaying ? @"Now playing" : @"Continue";
+    titleL.text = t ? (t.artist.length ? [NSString stringWithFormat:@"%@ - %@", t.title, t.artist] : t.title) : @"";
+    UIImage *img = e.coverImg;
+    artV.image = img;
+    artPh.hidden = (img != nil);
+    if (img != lastCover) {
+        lastCover = img;
+        UIImage *blurred = img ? Downscale(img, 24) : nil;
+        [UIView transitionWithView:bgImg duration:0.4 options:UIViewAnimationOptionTransitionCrossDissolve animations:^{ self->bgImg.image = blurred; } completion:nil];
+    }
+    if (!rolling) {
+        if (lastCount != (NSInteger)e.tracks.count) {
+            lastCount = e.tracks.count;
+            [self setTile:tiles[0] track:[self randomTrack:nil]];
+            [self setTile:tiles[2] track:[self randomTrack:nil]];
+        }
+        if (img) { tiles[1].image = img; tiles[1].tag++; }
+        else [self setTile:tiles[1] track:t];
+    }
+    recentShelf.items = [e recentTracks];
+    mostShelf.items = [e mostPlayed];
+    [self.view setNeedsLayout];
+}
+
 - (void)playTap {
     Engine *e = [Engine shared];
     if (!e.isPlaying) [e togglePlay];
     [gRoot showPlayer];
 }
-- (void)refresh {
-    Engine *e = [Engine shared];
-    Track *t = [e current];
-    BOOL has = e.tracks.count > 0;
-    contL.hidden = titleL.hidden = playBtn.hidden = !has;
-    emptyL.hidden = has;
-    titleL.text = t ? (t.artist.length ? [NSString stringWithFormat:@"%@ - %@", t.title, t.artist] : t.title) : @"";
-    hero.image = e.coverImg;
-    recentShelf.items = [e recentTracks];
-    mostShelf.items = [e mostPlayed];
-    [self.view setNeedsLayout];
+
+- (void)roll {
+    if (rolling || ![Engine shared].tracks.count) return;
+    rolling = YES; rollN = 0;
+    [rollBtn setTitle:@"rolling!!" forState:UIControlStateNormal];
+    rollTimer = [NSTimer scheduledTimerWithTimeInterval:0.12 target:self selector:@selector(rollStep) userInfo:nil repeats:YES];
 }
+
+- (void)rollStep {
+    rollN++;
+    BOOL last = rollN >= 14;
+    for (NSInteger i = 0; i < 3; i++) {
+        UIImageView *tv = tiles[i];
+        Track *t = [self randomTrack:nil];
+        if (last && i == 1) { t = [self randomTrack:[Engine shared].current]; pick = t; }
+        [self setTile:tv track:t];
+        tv.transform = CGAffineTransformMakeScale(0.93, 0.93);
+        [UIView animateWithDuration:0.11 animations:^{ tv.transform = CGAffineTransformIdentity; }];
+    }
+    if (last) {
+        [rollTimer invalidate]; rollTimer = nil;
+        Track *chosen = pick;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (chosen) [[Engine shared] playTrack:chosen];
+            self->rolling = NO;
+            [self->rollBtn setTitle:@"roll!!" forState:UIControlStateNormal];
+            [self->pager setContentOffset:CGPointZero animated:YES];
+        });
+    }
+}
+
+- (void)more:(Track *)t {
+    Engine *e = [Engine shared];
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:t.title message:(t.artist.length ? t.artist : nil) preferredStyle:UIAlertControllerStyleActionSheet];
+    [a addAction:[UIAlertAction actionWithTitle:@"Play" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { [e playTrack:t]; }]];
+    [a addAction:[UIAlertAction actionWithTitle:([e isFav:t] ? @"Remove from favorites" : @"Add to favorites") style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { [e toggleFav:t]; }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+
+- (void)scrollViewDidScroll:(UIScrollView *)s {
+    if (s == pager) {
+        pc.currentPage = (NSInteger)round(s.contentOffset.x / MAX(1, s.bounds.size.width));
+        return;
+    }
+    if (s == sv) {
+        CGFloat heroH = self.view.bounds.size.height * 0.6;
+        CGFloat k = MAX(0, s.contentOffset.y);
+        heroBox.transform = CGAffineTransformMakeTranslation(0, k * 0.45);
+        heroBox.alpha = MAX(0, 1 - k / (heroH * 0.85));
+    }
+}
+
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     CGFloat W = self.view.bounds.size.width, H = self.view.bounds.size.height;
-    sv.frame = self.view.bounds;
+    CGFloat top = MAX(self.view.safeAreaInsets.top, 20);
     CGFloat heroH = H * 0.6;
-    hero.frame = CGRectMake(0, 0, W, heroH);
-    dim.frame = hero.frame;
-    fade.frame = CGRectMake(0, H * 0.22, W, H * 0.42);
+    sv.frame = self.view.bounds;
+    heroBox.transform = CGAffineTransformIdentity;
+    heroBox.frame = CGRectMake(0, 0, W, heroH);
+    bgImg.frame = CGRectMake(0, -320, W, heroH + 320);
+    bgBlur.frame = bgImg.frame;
+    dim.frame = bgImg.frame;
+    fade.frame = CGRectMake(0, heroH * 0.42, W, heroH * 0.58 + 1);
     grad.frame = fade.bounds;
-    CGFloat y = H * 0.40;
-    contL.frame = CGRectMake(24, y, W - 48, 22);
-    titleL.frame = CGRectMake(24, y + 22, W - 48, 40);
-    playBtn.frame = CGRectMake(24, y + 72, 124, 48);
-    emptyL.frame = CGRectMake(24, H * 0.4, W - 48, 80);
-    CGFloat sy = H * 0.57;
+    pager.frame = CGRectMake(0, 0, W, heroH);
+    pager.contentSize = CGSizeMake(W * 2, heroH);
+    contPage.frame = CGRectMake(0, 0, W, heroH);
+    gachaPage.frame = CGRectMake(W, 0, W, heroH);
+    pc.frame = CGRectMake(0, heroH - 14, W, 10);
+    logo.frame = CGRectMake(24, top + 8, 34, 34);
+
+    // shared text rows (bottom anchored)
+    CGFloat by = heroH - 18 - 38;
+    playBtn.frame = CGRectMake(24, by, 104, 38);
+    rollBtn.frame = CGRectMake(24, by, 116, 38);
+    titleL.frame = CGRectMake(24, by - 44, W - 48, 36);
+    contL.frame = CGRectMake(24, by - 66, W - 48, 20);
+    gTitle.frame = CGRectMake(24, by - 44, W * 0.6, 36);
+    gSmall.frame = CGRectMake(24, by - 66, W - 48, 20);
+
+    // continue page art
+    CGFloat as = W * 0.48;
+    artV.frame = CGRectMake((W - as) / 2, MAX(top + 52, H * 0.12), as, as);
+    artPh.frame = artV.bounds;
+
+    // gacha page collage
+    CGFloat ts = W * 0.42, y0 = H * 0.12;
+    tiles[0].frame = CGRectMake(W * 0.6, y0 - ts - 12, ts, ts);
+    tiles[1].frame = CGRectMake(W * 0.5, y0, ts, ts);
+    tiles[2].frame = CGRectMake(W * 0.56, y0 + ts + 12, ts, ts);
+    gIcon.frame = CGRectMake(28, y0 + ts * 0.3, 64, 64);
+
+    // shelves
+    CGFloat y = heroH + 6;
     BOOL r = recentShelf.items.count > 0, m = mostShelf.items.count > 0;
     recentShelf.hidden = !r; mostShelf.hidden = !m;
-    recentShelf.frame = CGRectMake(0, sy, W, 236);
-    if (r) sy += 246;
-    mostShelf.frame = CGRectMake(0, sy, W, 236);
-    if (m) sy += 246;
-    sv.contentSize = CGSizeMake(W, MAX(sy + kBottomPad, H + 1));
+    recentShelf.frame = CGRectMake(0, y, W, kShelfH);
+    if (r) y += kShelfH + 14;
+    mostShelf.frame = CGRectMake(0, y, W, kRankH);
+    if (m) y += kRankH + 14;
+    emptyL.frame = CGRectMake(24, heroH * 0.55, W - 48, 80);
+    sv.contentSize = CGSizeMake(W, MAX(y + kBottomPad, H + 1));
+    [self scrollViewDidScroll:sv];
 }
 @end
 
