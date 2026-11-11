@@ -1,0 +1,1613 @@
+#import <UIKit/UIKit.h>
+#import <AVFoundation/AVFoundation.h>
+#import <MediaPlayer/MediaPlayer.h>
+#import <QuartzCore/QuartzCore.h>
+
+#define ACCENT [UIColor colorWithRed:1.0 green:0.42 blue:0.61 alpha:1.0]
+#define WHITEA(a) [UIColor colorWithWhite:1.0 alpha:(a)]
+
+static NSString *const kTrack = @"EngineTrack";
+static NSString *const kPlay = @"EnginePlay";
+static NSString *const kLib = @"EngineLib";
+static NSString *const kTick = @"EngineTick";
+static const CGFloat kBottomPad = 170;
+
+#pragma mark - helpers
+
+static BOOL IsAudioExt(NSString *e) {
+    static NSSet *s; static dispatch_once_t o;
+    dispatch_once(&o, ^{ s = [NSSet setWithObjects:@"mp3", @"m4a", @"aac", @"wav", @"aif", @"aiff", @"caf", @"mp4", nil]; });
+    return [s containsObject:[e lowercaseString]];
+}
+static void Post(NSString *n) { [[NSNotificationCenter defaultCenter] postNotificationName:n object:nil]; }
+static NSString *Fmt(NSTimeInterval t) {
+    if (!isfinite(t) || t < 0) t = 0;
+    NSInteger s = (NSInteger)t;
+    return [NSString stringWithFormat:@"%ld:%02ld", (long)(s / 60), (long)(s % 60)];
+}
+static NSString *DocsDir(void) {
+    return NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+}
+static UIImage *Downscale(UIImage *img, CGFloat maxDim) {
+    CGSize s = img.size;
+    CGFloat m = MAX(s.width, s.height);
+    if (m <= maxDim || m <= 0) return img;
+    CGFloat k = maxDim / m;
+    CGSize ns = CGSizeMake(floor(s.width * k), floor(s.height * k));
+    UIGraphicsBeginImageContextWithOptions(ns, YES, 1);
+    [img drawInRect:CGRectMake(0, 0, ns.width, ns.height)];
+    UIImage *o = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return o ?: img;
+}
+static UIColor *AvgColor(UIImage *img) {
+    UIColor *def = [UIColor colorWithRed:0.17 green:0.09 blue:0.13 alpha:1];
+    if (!img || !img.CGImage) return def;
+    unsigned char px[4] = {0, 0, 0, 0};
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(px, 1, 1, 8, 4, cs, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return def;
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, 1, 1), img.CGImage);
+    CGContextRelease(ctx);
+    return [UIColor colorWithRed:px[0] / 255.0 * 0.72 green:px[1] / 255.0 * 0.72 blue:px[2] / 255.0 * 0.72 alpha:1];
+}
+
+#pragma mark - models
+
+@interface Track : NSObject
+@property (nonatomic, copy) NSString *path, *rel, *title, *artist, *ext;
+@end
+@implementation Track
+@end
+
+@interface Line : NSObject
+@property (nonatomic) NSTimeInterval t;
+@property (nonatomic, copy) NSString *text;
+@end
+@implementation Line
+@end
+
+#pragma mark - engine
+
+@interface Engine : NSObject <AVAudioPlayerDelegate>
+@property (nonatomic, strong) NSArray<Track *> *tracks;
+@property (nonatomic) NSInteger idx;
+@property (nonatomic, strong) AVAudioPlayer *player;
+@property (nonatomic, strong) NSArray<Line *> *lines;
+@property (nonatomic) NSInteger activeLine;
+@property (nonatomic, strong) UIImage *coverImg;
+@property (nonatomic) BOOL shuffleOn;
+@property (nonatomic) NSInteger repeatMode, sleepMin;
++ (instancetype)shared;
+- (Track *)current;
+- (BOOL)isPlaying;
+- (void)scanLibrary;
+- (void)playIndex:(NSInteger)i autoplay:(BOOL)ap;
+- (void)playTrack:(Track *)t;
+- (void)togglePlay;
+- (void)next;
+- (void)prev;
+- (void)seek:(NSTimeInterval)t;
+- (void)deleteTrack:(Track *)t;
+- (void)artForPath:(NSString *)path maxDim:(CGFloat)d done:(void (^)(UIImage *))done;
+- (NSArray<Track *> *)recentTracks;
+- (NSArray<Track *> *)mostPlayed;
+- (BOOL)isFav:(Track *)t;
+- (void)toggleFav:(Track *)t;
+- (void)cycleSleep;
+@end
+
+@implementation Engine {
+    NSCache *artCache;
+    NSMutableSet *noArt;
+    NSMutableDictionary<NSString *, NSDictionary *> *meta;
+    dispatch_queue_t artQ, metaQ;
+    NSTimer *tick, *sleepTimer;
+    BOOL recorded;
+}
+
++ (instancetype)shared {
+    static Engine *e; static dispatch_once_t o;
+    dispatch_once(&o, ^{ e = [Engine new]; [e setup]; });
+    return e;
+}
+
+- (void)setup {
+    _tracks = @[]; _idx = -1; _activeLine = -1;
+    artCache = [NSCache new]; artCache.countLimit = 150;
+    noArt = [NSMutableSet new];
+    meta = [NSMutableDictionary new];
+    artQ = dispatch_queue_create("pp.art", DISPATCH_QUEUE_SERIAL);
+    metaQ = dispatch_queue_create("pp.meta", DISPATCH_QUEUE_SERIAL);
+    [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback error:nil];
+    [[AVAudioSession sharedInstance] setActive:YES error:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(onInterrupt:) name:AVAudioSessionInterruptionNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(scanLibrary) name:UIApplicationDidBecomeActiveNotification object:nil];
+    [self setupRemote];
+    tick = [NSTimer scheduledTimerWithTimeInterval:0.25 target:self selector:@selector(onTick) userInfo:nil repeats:YES];
+}
+
+- (Track *)current { return (_idx >= 0 && _idx < (NSInteger)_tracks.count) ? _tracks[_idx] : nil; }
+- (BOOL)isPlaying { return _player.playing; }
+
+#pragma mark library
+
+- (void)scanLibrary {
+    NSString *curRel = [self current].rel;
+    NSString *docs = DocsDir();
+    NSMutableArray<NSString *> *rels = [NSMutableArray new];
+    NSDirectoryEnumerator *en = [[NSFileManager defaultManager] enumeratorAtPath:docs];
+    for (NSString *rel in en) {
+        if (IsAudioExt(rel.pathExtension)) [rels addObject:rel];
+    }
+    [rels sortUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+    NSMutableArray<Track *> *nt = [NSMutableArray new];
+    for (NSString *rel in rels) {
+        Track *t = [Track new];
+        t.rel = rel;
+        t.path = [docs stringByAppendingPathComponent:rel];
+        t.ext = rel.pathExtension;
+        NSDictionary *m = meta[t.path];
+        NSString *mt = m[@"title"], *ma = m[@"artist"];
+        t.title = mt.length ? mt : [rel.lastPathComponent stringByDeletingPathExtension];
+        t.artist = ma ?: @"";
+        [nt addObject:t];
+    }
+    _tracks = nt;
+    _idx = -1;
+    for (NSInteger i = 0; i < (NSInteger)nt.count; i++) {
+        if (curRel && [nt[i].rel isEqualToString:curRel]) { _idx = i; break; }
+    }
+    if (_idx < 0 && curRel) {
+        _player.delegate = nil; [_player stop]; _player = nil;
+        _coverImg = nil; _lines = nil;
+    }
+    if (_idx < 0 && !_player) {
+        if (nt.count) {
+            NSString *last = [[NSUserDefaults standardUserDefaults] stringForKey:@"last"];
+            NSInteger i = 0;
+            for (NSInteger k = 0; k < (NSInteger)nt.count; k++) if (last && [nt[k].rel isEqualToString:last]) { i = k; break; }
+            [self playIndex:i autoplay:NO];
+        } else {
+            Post(kTrack); Post(kPlay);
+            [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = nil;
+        }
+    }
+    Post(kLib);
+    [self loadMeta];
+}
+
+- (void)loadMeta {
+    NSMutableArray *todo = [NSMutableArray new];
+    for (Track *t in _tracks) if (!meta[t.path]) [todo addObject:t.path];
+    if (!todo.count) return;
+    dispatch_async(metaQ, ^{
+        NSMutableDictionary *batch = [NSMutableDictionary new];
+        NSInteger n = 0;
+        for (NSString *p in todo) {
+            AVURLAsset *a = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:p] options:nil];
+            NSString *ti = nil, *ar = nil;
+            for (AVMetadataItem *m in a.commonMetadata) {
+                if ([m.commonKey isEqualToString:AVMetadataCommonKeyTitle]) ti = m.stringValue;
+                else if ([m.commonKey isEqualToString:AVMetadataCommonKeyArtist]) ar = m.stringValue;
+            }
+            batch[p] = @{@"title": ti ?: @"", @"artist": ar ?: @""};
+            n++;
+            if (n % 20 == 0 || n == (NSInteger)todo.count) {
+                NSDictionary *b = [batch copy];
+                [batch removeAllObjects];
+                dispatch_async(dispatch_get_main_queue(), ^{ [self mergeMeta:b]; });
+            }
+        }
+    });
+}
+
+- (void)mergeMeta:(NSDictionary *)b {
+    for (NSString *p in b) meta[p] = b[p];
+    for (Track *t in _tracks) {
+        NSDictionary *m = b[t.path];
+        if (!m) continue;
+        if ([m[@"title"] length]) t.title = m[@"title"];
+        if ([m[@"artist"] length]) t.artist = m[@"artist"];
+    }
+    Post(kLib);
+    Post(kTrack);
+}
+
+- (void)deleteTrack:(Track *)t {
+    if ([[self current].rel isEqualToString:t.rel]) { _player.delegate = nil; [_player stop]; _player = nil; _idx = -1; }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm removeItemAtPath:t.path error:nil];
+    NSString *l = [self lrcPathFor:t.path];
+    if (l) [fm removeItemAtPath:l error:nil];
+    [meta removeObjectForKey:t.path];
+    [self scanLibrary];
+}
+
+#pragma mark art
+
+- (void)artForPath:(NSString *)path maxDim:(CGFloat)d done:(void (^)(UIImage *))done {
+    NSString *key = [NSString stringWithFormat:@"%@|%d", path, (int)d];
+    UIImage *c = [artCache objectForKey:key];
+    if (c) { done(c); return; }
+    if ([noArt containsObject:path]) { done(nil); return; }
+    dispatch_async(artQ, ^{
+        AVURLAsset *a = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:path] options:nil];
+        UIImage *img = nil;
+        for (AVMetadataItem *m in a.commonMetadata) {
+            if ([m.commonKey isEqualToString:AVMetadataCommonKeyArtwork]) {
+                id v = m.value;
+                NSData *data = nil;
+                if ([v isKindOfClass:[NSData class]]) data = v;
+                else if ([v isKindOfClass:[NSDictionary class]]) data = v[@"data"];
+                else data = m.dataValue;
+                if (data) img = [UIImage imageWithData:data];
+                break;
+            }
+        }
+        UIImage *out = img ? Downscale(img, d) : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (out) [self->artCache setObject:out forKey:key]; else [self->noArt addObject:path];
+            done(out);
+        });
+    });
+}
+
+#pragma mark history
+
+- (void)recordPlay:(Track *)t {
+    if (!t || recorded) return;
+    recorded = YES;
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    NSMutableArray *r = [[d arrayForKey:@"recent"] mutableCopy] ?: [NSMutableArray new];
+    [r removeObject:t.rel];
+    [r insertObject:t.rel atIndex:0];
+    while (r.count > 30) [r removeLastObject];
+    NSMutableDictionary *pl = [[d dictionaryForKey:@"plays"] mutableCopy] ?: [NSMutableDictionary new];
+    pl[t.rel] = @([pl[t.rel] integerValue] + 1);
+    [d setObject:r forKey:@"recent"];
+    [d setObject:pl forKey:@"plays"];
+    [d setObject:t.rel forKey:@"last"];
+    Post(kLib);
+}
+
+- (NSArray<Track *> *)recentTracks {
+    NSMutableDictionary *by = [NSMutableDictionary new];
+    for (Track *t in _tracks) by[t.rel] = t;
+    NSMutableArray *out = [NSMutableArray new];
+    for (NSString *r in [[NSUserDefaults standardUserDefaults] arrayForKey:@"recent"]) if (by[r]) [out addObject:by[r]];
+    return out;
+}
+
+- (NSArray<Track *> *)mostPlayed {
+    NSDictionary *pl = [[NSUserDefaults standardUserDefaults] dictionaryForKey:@"plays"];
+    NSMutableArray *out = [NSMutableArray new];
+    for (Track *t in _tracks) if ([pl[t.rel] integerValue] > 0) [out addObject:t];
+    [out sortUsingComparator:^NSComparisonResult(Track *a, Track *b) {
+        NSInteger x = [pl[a.rel] integerValue], y = [pl[b.rel] integerValue];
+        return x > y ? NSOrderedAscending : (x < y ? NSOrderedDescending : NSOrderedSame);
+    }];
+    if (out.count > 20) [out removeObjectsInRange:NSMakeRange(20, out.count - 20)];
+    return out;
+}
+
+- (BOOL)isFav:(Track *)t { return t && [[[NSUserDefaults standardUserDefaults] arrayForKey:@"favs"] containsObject:t.rel]; }
+- (void)toggleFav:(Track *)t {
+    if (!t) return;
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    NSMutableArray *f = [[d arrayForKey:@"favs"] mutableCopy] ?: [NSMutableArray new];
+    if ([f containsObject:t.rel]) [f removeObject:t.rel]; else [f addObject:t.rel];
+    [d setObject:f forKey:@"favs"];
+    Post(kTrack);
+}
+
+#pragma mark playback
+
+- (void)playTrack:(Track *)t {
+    for (NSInteger i = 0; i < (NSInteger)_tracks.count; i++) {
+        if ([_tracks[i].rel isEqualToString:t.rel]) { [self playIndex:i autoplay:YES]; return; }
+    }
+}
+
+- (void)playIndex:(NSInteger)i autoplay:(BOOL)ap {
+    if (i < 0 || i >= (NSInteger)_tracks.count) return;
+    _player.delegate = nil;
+    [_player stop];
+    _idx = i;
+    Track *t = _tracks[i];
+    recorded = NO;
+    _player = [[AVAudioPlayer alloc] initWithContentsOfURL:[NSURL fileURLWithPath:t.path] error:nil];
+    _coverImg = nil;
+    [self loadLyrics:t];
+    if (_player) {
+        _player.delegate = self;
+        [_player prepareToPlay];
+        if (ap) { [_player play]; [self recordPlay:t]; }
+    }
+    Post(kTrack); Post(kPlay);
+    [self updateNowPlaying];
+    [self artForPath:t.path maxDim:900 done:^(UIImage *img) {
+        if ([[self current].rel isEqualToString:t.rel]) {
+            self->_coverImg = img;
+            Post(kTrack);
+            [self updateNowPlaying];
+        }
+    }];
+}
+
+- (void)togglePlay {
+    if (!_player) return;
+    if (_player.playing) [_player pause];
+    else { [_player play]; [self recordPlay:[self current]]; }
+    Post(kPlay);
+    [self updateNowPlaying];
+}
+
+- (NSInteger)nextIndex {
+    if (_shuffleOn && _tracks.count > 1) {
+        NSInteger n;
+        do { n = arc4random_uniform((uint32_t)_tracks.count); } while (n == _idx);
+        return n;
+    }
+    return (_idx + 1) % MAX(1, (NSInteger)_tracks.count);
+}
+
+- (void)next { if (_tracks.count) [self playIndex:[self nextIndex] autoplay:YES]; }
+
+- (void)prev {
+    if (!_tracks.count) return;
+    if (_player.currentTime > 3) { [self seek:0]; return; }
+    [self playIndex:(_idx - 1 + (NSInteger)_tracks.count) % (NSInteger)_tracks.count autoplay:YES];
+}
+
+- (void)seek:(NSTimeInterval)t {
+    _player.currentTime = t;
+    [self updateNowPlaying];
+}
+
+- (void)audioPlayerDidFinishPlaying:(AVAudioPlayer *)p successfully:(BOOL)flag {
+    if (_repeatMode == 2) { p.currentTime = 0; [p play]; }
+    else if (_repeatMode == 1 || _shuffleOn || _idx < (NSInteger)_tracks.count - 1) [self next];
+    else { Post(kPlay); [self updateNowPlaying]; }
+}
+
+- (void)cycleSleep {
+    NSInteger opts[] = {0, 15, 30, 60};
+    int k = 0;
+    for (int i = 0; i < 4; i++) if (opts[i] == _sleepMin) k = i;
+    _sleepMin = opts[(k + 1) % 4];
+    [sleepTimer invalidate]; sleepTimer = nil;
+    if (_sleepMin) sleepTimer = [NSTimer scheduledTimerWithTimeInterval:_sleepMin * 60 target:self selector:@selector(sleepFire) userInfo:nil repeats:NO];
+    Post(kPlay);
+}
+
+- (void)sleepFire {
+    [_player pause];
+    _sleepMin = 0;
+    Post(kPlay);
+    [self updateNowPlaying];
+}
+
+- (void)onInterrupt:(NSNotification *)n {
+    NSUInteger type = [n.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue];
+    if (type == AVAudioSessionInterruptionTypeBegan) { Post(kPlay); return; }
+    NSUInteger o = [n.userInfo[AVAudioSessionInterruptionOptionKey] unsignedIntegerValue];
+    if (o & AVAudioSessionInterruptionOptionShouldResume) {
+        [[AVAudioSession sharedInstance] setActive:YES error:nil];
+        [_player play];
+    }
+    Post(kPlay);
+}
+
+- (void)onTick {
+    if (!_player) return;
+    NSInteger a = -1;
+    NSTimeInterval t = _player.currentTime;
+    for (NSInteger i = 0; i < (NSInteger)_lines.count; i++) {
+        if (_lines[i].t <= t + 0.2) a = i; else break;
+    }
+    _activeLine = a;
+    Post(kTick);
+}
+
+#pragma mark lyrics
+
+- (NSString *)lrcPathFor:(NSString *)path {
+    NSString *b = [path stringByDeletingPathExtension];
+    for (NSString *e in @[@"lrc", @"LRC", @"Lrc"]) {
+        NSString *p = [b stringByAppendingPathExtension:e];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:p]) return p;
+    }
+    return nil;
+}
+
+- (void)loadLyrics:(Track *)t {
+    _lines = nil; _activeLine = -1;
+    NSString *p = [self lrcPathFor:t.path];
+    if (!p) return;
+    NSStringEncoding enc;
+    NSString *s = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
+    if (!s) s = [NSString stringWithContentsOfFile:p usedEncoding:&enc error:nil];
+    if (!s) return;
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"\\[(\\d+):(\\d+(?:\\.\\d+)?)\\]" options:0 error:nil];
+    NSMutableArray<Line *> *out = [NSMutableArray new];
+    [s enumerateLinesUsingBlock:^(NSString *ln, BOOL *stop) {
+        NSArray *ms = [re matchesInString:ln options:0 range:NSMakeRange(0, ln.length)];
+        if (!ms.count) return;
+        NSString *txt = [[ln stringByReplacingOccurrencesOfString:@"\\[[^\\]]*\\]" withString:@"" options:NSRegularExpressionSearch range:NSMakeRange(0, ln.length)] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (!txt.length) return;
+        for (NSTextCheckingResult *m in ms) {
+            Line *l = [Line new];
+            l.t = [[ln substringWithRange:[m rangeAtIndex:1]] doubleValue] * 60 + [[ln substringWithRange:[m rangeAtIndex:2]] doubleValue];
+            l.text = txt;
+            [out addObject:l];
+        }
+    }];
+    [out sortUsingComparator:^NSComparisonResult(Line *a, Line *b) {
+        return a.t < b.t ? NSOrderedAscending : (a.t > b.t ? NSOrderedDescending : NSOrderedSame);
+    }];
+    _lines = out;
+}
+
+#pragma mark lock screen
+
+- (void)setupRemote {
+    MPRemoteCommandCenter *rc = [MPRemoteCommandCenter sharedCommandCenter];
+    [rc.playCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+        [self->_player play]; Post(kPlay); [self updateNowPlaying];
+        return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    [rc.pauseCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+        [self->_player pause]; Post(kPlay); [self updateNowPlaying];
+        return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    [rc.togglePlayPauseCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+        [self togglePlay];
+        return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    [rc.nextTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+        [self next];
+        return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    [rc.previousTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+        [self prev];
+        return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    [rc.changePlaybackPositionCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+        [self seek:((MPChangePlaybackPositionCommandEvent *)e).positionTime];
+        return MPRemoteCommandHandlerStatusSuccess;
+    }];
+}
+
+- (void)updateNowPlaying {
+    Track *t = [self current];
+    if (!t || !_player) { [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = nil; return; }
+    NSMutableDictionary *i = [NSMutableDictionary new];
+    i[MPMediaItemPropertyTitle] = t.title;
+    i[MPMediaItemPropertyArtist] = t.artist ?: @"";
+    i[MPMediaItemPropertyPlaybackDuration] = @(_player.duration);
+    i[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(_player.currentTime);
+    i[MPNowPlayingInfoPropertyPlaybackRate] = @(_player.playing ? 1.0 : 0.0);
+    UIImage *img = _coverImg;
+    if (img) i[MPMediaItemPropertyArtwork] = [[MPMediaItemArtwork alloc] initWithBoundsSize:img.size requestHandler:^UIImage *(CGSize s) { return img; }];
+    [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = i;
+}
+@end
+
+#pragma mark - icons
+
+typedef NS_ENUM(NSInteger, IconType) {
+    IconHome, IconSearch, IconLibrary, IconImport, IconRewind, IconForward,
+    IconPause, IconPlay, IconHeart, IconHeartFill, IconChevUp, IconChevDown
+};
+
+@interface IconView : UIView
+@property (nonatomic) IconType type;
+@property (nonatomic, strong) UIColor *color;
++ (instancetype)icon:(IconType)t;
+@end
+
+@implementation IconView
++ (instancetype)icon:(IconType)t {
+    IconView *v = [IconView new];
+    v.type = t;
+    v.color = [UIColor whiteColor];
+    v.backgroundColor = [UIColor clearColor];
+    v.opaque = NO;
+    v.userInteractionEnabled = NO;
+    return v;
+}
+- (void)setType:(IconType)t { _type = t; [self setNeedsDisplay]; }
+- (void)setColor:(UIColor *)c { _color = c; [self setNeedsDisplay]; }
+
+- (void)drawRect:(CGRect)rect {
+    CGRect b = CGRectInset(self.bounds, self.bounds.size.width * 0.1, self.bounds.size.height * 0.1);
+    CGFloat x = b.origin.x, y = b.origin.y, w = b.size.width, h = b.size.height;
+    [self.color setFill];
+    [self.color setStroke];
+    UIBezierPath *p = [UIBezierPath bezierPath];
+    p.lineCapStyle = kCGLineCapRound;
+    p.lineJoinStyle = kCGLineJoinRound;
+    p.lineWidth = MAX(2.0, w * 0.09);
+    switch (self.type) {
+        case IconHome: {
+            [p moveToPoint:CGPointMake(x + w / 2, y)];
+            [p addLineToPoint:CGPointMake(x + w, y + h * 0.45)];
+            [p addLineToPoint:CGPointMake(x + w * 0.85, y + h * 0.45)];
+            [p addLineToPoint:CGPointMake(x + w * 0.85, y + h)];
+            [p addLineToPoint:CGPointMake(x + w * 0.15, y + h)];
+            [p addLineToPoint:CGPointMake(x + w * 0.15, y + h * 0.45)];
+            [p addLineToPoint:CGPointMake(x, y + h * 0.45)];
+            [p closePath];
+            [p fill]; [p stroke];
+            break;
+        }
+        case IconSearch: {
+            UIBezierPath *c = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(x, y, w * 0.72, h * 0.72)];
+            c.lineWidth = p.lineWidth;
+            [c stroke];
+            [p moveToPoint:CGPointMake(x + w * 0.64, y + h * 0.64)];
+            [p addLineToPoint:CGPointMake(x + w, y + h)];
+            [p stroke];
+            break;
+        }
+        case IconLibrary: {
+            UIBezierPath *r = [UIBezierPath bezierPathWithRoundedRect:b cornerRadius:w * 0.22];
+            r.lineWidth = p.lineWidth;
+            [r stroke];
+            [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(x + w * 0.27, y + h * 0.55, w * 0.24, h * 0.2)] fill];
+            [p moveToPoint:CGPointMake(x + w * 0.5, y + h * 0.63)];
+            [p addLineToPoint:CGPointMake(x + w * 0.5, y + h * 0.25)];
+            [p addLineToPoint:CGPointMake(x + w * 0.7, y + h * 0.3)];
+            [p stroke];
+            break;
+        }
+        case IconImport: {
+            [p moveToPoint:CGPointMake(x + w / 2, y)];
+            [p addLineToPoint:CGPointMake(x + w / 2, y + h * 0.62)];
+            [p moveToPoint:CGPointMake(x + w * 0.25, y + h * 0.4)];
+            [p addLineToPoint:CGPointMake(x + w / 2, y + h * 0.65)];
+            [p addLineToPoint:CGPointMake(x + w * 0.75, y + h * 0.4)];
+            [p moveToPoint:CGPointMake(x, y + h * 0.62)];
+            [p addLineToPoint:CGPointMake(x, y + h)];
+            [p addLineToPoint:CGPointMake(x + w, y + h)];
+            [p addLineToPoint:CGPointMake(x + w, y + h * 0.62)];
+            [p stroke];
+            break;
+        }
+        case IconRewind: {
+            [p moveToPoint:CGPointMake(x + w * 0.5, y)];
+            [p addLineToPoint:CGPointMake(x + w * 0.5, y + h)];
+            [p addLineToPoint:CGPointMake(x, y + h / 2)];
+            [p closePath];
+            [p moveToPoint:CGPointMake(x + w, y)];
+            [p addLineToPoint:CGPointMake(x + w, y + h)];
+            [p addLineToPoint:CGPointMake(x + w * 0.5, y + h / 2)];
+            [p closePath];
+            p.lineWidth = w * 0.12;
+            [p fill]; [p stroke];
+            break;
+        }
+        case IconForward: {
+            [p moveToPoint:CGPointMake(x + w * 0.5, y)];
+            [p addLineToPoint:CGPointMake(x + w * 0.5, y + h)];
+            [p addLineToPoint:CGPointMake(x + w, y + h / 2)];
+            [p closePath];
+            [p moveToPoint:CGPointMake(x, y)];
+            [p addLineToPoint:CGPointMake(x, y + h)];
+            [p addLineToPoint:CGPointMake(x + w * 0.5, y + h / 2)];
+            [p closePath];
+            p.lineWidth = w * 0.12;
+            [p fill]; [p stroke];
+            break;
+        }
+        case IconPause: {
+            [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(x + w * 0.12, y, w * 0.28, h) cornerRadius:w * 0.12] fill];
+            [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(x + w * 0.6, y, w * 0.28, h) cornerRadius:w * 0.12] fill];
+            break;
+        }
+        case IconPlay: {
+            [p moveToPoint:CGPointMake(x + w * 0.15, y)];
+            [p addLineToPoint:CGPointMake(x + w, y + h / 2)];
+            [p addLineToPoint:CGPointMake(x + w * 0.15, y + h)];
+            [p closePath];
+            p.lineWidth = w * 0.14;
+            [p fill]; [p stroke];
+            break;
+        }
+        case IconHeart:
+        case IconHeartFill: {
+            [p moveToPoint:CGPointMake(x + w / 2, y + h)];
+            [p addCurveToPoint:CGPointMake(x, y + h * 0.3) controlPoint1:CGPointMake(x + w * 0.3, y + h * 0.85) controlPoint2:CGPointMake(x, y + h * 0.6)];
+            [p addArcWithCenter:CGPointMake(x + w * 0.25, y + h * 0.3) radius:w * 0.25 startAngle:M_PI endAngle:0 clockwise:YES];
+            [p addArcWithCenter:CGPointMake(x + w * 0.75, y + h * 0.3) radius:w * 0.25 startAngle:M_PI endAngle:0 clockwise:YES];
+            [p addCurveToPoint:CGPointMake(x + w / 2, y + h) controlPoint1:CGPointMake(x + w, y + h * 0.6) controlPoint2:CGPointMake(x + w * 0.7, y + h * 0.85)];
+            [p closePath];
+            if (self.type == IconHeartFill) [p fill];
+            [p stroke];
+            break;
+        }
+        case IconChevUp: {
+            [p moveToPoint:CGPointMake(x + w * 0.1, y + h * 0.65)];
+            [p addLineToPoint:CGPointMake(x + w / 2, y + h * 0.3)];
+            [p addLineToPoint:CGPointMake(x + w * 0.9, y + h * 0.65)];
+            [p stroke];
+            break;
+        }
+        case IconChevDown: {
+            [p moveToPoint:CGPointMake(x + w * 0.1, y + h * 0.35)];
+            [p addLineToPoint:CGPointMake(x + w / 2, y + h * 0.7)];
+            [p addLineToPoint:CGPointMake(x + w * 0.9, y + h * 0.35)];
+            [p stroke];
+            break;
+        }
+    }
+}
+@end
+
+#define ICON_TAG 777
+static UIButton *IconBtn(UIView *parent, IconType t, id target, SEL sel) {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    IconView *ic = [IconView icon:t];
+    ic.tag = ICON_TAG;
+    [b addSubview:ic];
+    [b addTarget:target action:sel forControlEvents:UIControlEventTouchUpInside];
+    [parent addSubview:b];
+    return b;
+}
+static void PlaceBtn(UIButton *b, CGRect f, CGFloat inset) {
+    b.frame = f;
+    [b viewWithTag:ICON_TAG].frame = CGRectInset(b.bounds, inset, inset);
+}
+static void SetIcon(UIButton *b, IconType t) { ((IconView *)[b viewWithTag:ICON_TAG]).type = t; }
+
+#pragma mark - forward
+
+@class RootVC;
+static __weak RootVC *gRoot;
+@interface RootVC : UIViewController
+- (void)showPlayer;
+@end
+
+#pragma mark - tab bar
+
+@interface TabBarView : UIView
+@property (nonatomic, copy) void (^onSelect)(NSInteger);
+@property (nonatomic) NSInteger selected;
+@end
+
+@implementation TabBarView {
+    UIVisualEffectView *blur;
+    UIView *pill;
+    NSMutableArray<IconView *> *icons;
+    NSMutableArray<UIButton *> *btns;
+}
+- (instancetype)initWithFrame:(CGRect)f {
+    self = [super initWithFrame:f];
+    self.layer.cornerRadius = 32;
+    self.clipsToBounds = YES;
+    blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleDark]];
+    [self addSubview:blur];
+    pill = [UIView new];
+    pill.backgroundColor = WHITEA(0.16);
+    [self addSubview:pill];
+    icons = [NSMutableArray new]; btns = [NSMutableArray new];
+    IconType ts[] = {IconHome, IconSearch, IconLibrary, IconImport};
+    for (int i = 0; i < 4; i++) {
+        IconView *ic = [IconView icon:ts[i]];
+        [self addSubview:ic];
+        [icons addObject:ic];
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+        b.tag = i;
+        [b addTarget:self action:@selector(tap:) forControlEvents:UIControlEventTouchUpInside];
+        [self addSubview:b];
+        [btns addObject:b];
+    }
+    return self;
+}
+- (void)placePill {
+    CGFloat sw = (self.bounds.size.width - 16) / 4;
+    pill.frame = CGRectMake(8 + _selected * sw + 4, 8, sw - 8, self.bounds.size.height - 16);
+    pill.layer.cornerRadius = pill.frame.size.height / 2;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    blur.frame = self.bounds;
+    CGFloat sw = (self.bounds.size.width - 16) / 4, H = self.bounds.size.height;
+    for (int i = 0; i < 4; i++) {
+        CGFloat x = 8 + i * sw;
+        btns[i].frame = CGRectMake(x, 0, sw, H);
+        icons[i].frame = CGRectMake(x + (sw - 28) / 2, (H - 28) / 2, 28, 28);
+    }
+    [self placePill];
+}
+- (void)setSelected:(NSInteger)s {
+    _selected = s;
+    [UIView animateWithDuration:0.25 animations:^{ [self placePill]; }];
+}
+- (void)tap:(UIButton *)b {
+    self.selected = b.tag;
+    if (self.onSelect) self.onSelect(b.tag);
+}
+@end
+
+#pragma mark - mini player
+
+@interface MiniPlayer : UIView
+@end
+
+@implementation MiniPlayer {
+    UIVisualEffectView *blur;
+    UIImageView *thumb;
+    UILabel *titleL, *artistL;
+    UIButton *playB;
+}
+- (instancetype)initWithFrame:(CGRect)f {
+    self = [super initWithFrame:f];
+    self.layer.cornerRadius = 22;
+    self.clipsToBounds = YES;
+    blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleDark]];
+    [self addSubview:blur];
+    thumb = [UIImageView new];
+    thumb.contentMode = UIViewContentModeScaleAspectFill;
+    thumb.clipsToBounds = YES;
+    thumb.layer.cornerRadius = 10;
+    thumb.backgroundColor = WHITEA(0.15);
+    [self addSubview:thumb];
+    titleL = [UILabel new]; titleL.font = [UIFont boldSystemFontOfSize:15]; titleL.textColor = [UIColor whiteColor];
+    artistL = [UILabel new]; artistL.font = [UIFont systemFontOfSize:12]; artistL.textColor = WHITEA(0.6);
+    [self addSubview:titleL]; [self addSubview:artistL];
+    playB = IconBtn(self, IconPause, self, @selector(toggle));
+    [self addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(open)]];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(refresh) name:kTrack object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(refresh) name:kPlay object:nil];
+    return self;
+}
+- (void)toggle { [[Engine shared] togglePlay]; }
+- (void)open { [gRoot showPlayer]; }
+- (void)refresh {
+    Engine *e = [Engine shared];
+    Track *t = [e current];
+    titleL.text = t.title;
+    artistL.text = t.artist.length ? t.artist : @"Unknown artist";
+    thumb.image = e.coverImg;
+    SetIcon(playB, e.isPlaying ? IconPause : IconPlay);
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat W = self.bounds.size.width, H = self.bounds.size.height;
+    blur.frame = self.bounds;
+    thumb.frame = CGRectMake(8, 8, H - 16, H - 16);
+    titleL.frame = CGRectMake(H, 10, W - H - 60, 20);
+    artistL.frame = CGRectMake(H, 30, W - H - 60, 16);
+    PlaceBtn(playB, CGRectMake(W - 54, 0, 50, H), 14);
+}
+@end
+
+#pragma mark - shelf (horizontal card list)
+
+@interface CardCell : UICollectionViewCell
+@property (nonatomic, strong) UIImageView *img;
+@property (nonatomic, strong) UILabel *t, *s;
+@property (nonatomic, copy) NSString *rel;
+@end
+@implementation CardCell
+- (instancetype)initWithFrame:(CGRect)f {
+    self = [super initWithFrame:f];
+    _img = [[UIImageView alloc] initWithFrame:CGRectMake(0, 0, 150, 150)];
+    _img.contentMode = UIViewContentModeScaleAspectFill;
+    _img.clipsToBounds = YES;
+    _img.layer.cornerRadius = 20;
+    _img.backgroundColor = WHITEA(0.12);
+    [self.contentView addSubview:_img];
+    _t = [[UILabel alloc] initWithFrame:CGRectMake(2, 156, 146, 20)];
+    _t.font = [UIFont boldSystemFontOfSize:16]; _t.textColor = [UIColor whiteColor];
+    _s = [[UILabel alloc] initWithFrame:CGRectMake(2, 175, 146, 16)];
+    _s.font = [UIFont systemFontOfSize:13]; _s.textColor = WHITEA(0.55);
+    [self.contentView addSubview:_t]; [self.contentView addSubview:_s];
+    return self;
+}
+@end
+
+@interface ShelfView : UIView <UICollectionViewDataSource, UICollectionViewDelegate>
+@property (nonatomic, copy) NSArray<Track *> *items;
+@property (nonatomic, copy) void (^onTap)(Track *);
+- (instancetype)initWithTitle:(NSString *)t;
+@end
+
+@implementation ShelfView {
+    UILabel *head;
+    UICollectionView *cv;
+}
+- (instancetype)initWithTitle:(NSString *)t {
+    self = [super initWithFrame:CGRectZero];
+    head = [UILabel new];
+    head.text = t; head.font = [UIFont boldSystemFontOfSize:22]; head.textColor = [UIColor whiteColor];
+    [self addSubview:head];
+    UICollectionViewFlowLayout *fl = [UICollectionViewFlowLayout new];
+    fl.scrollDirection = UICollectionViewScrollDirectionHorizontal;
+    fl.itemSize = CGSizeMake(150, 192);
+    fl.minimumLineSpacing = 16;
+    fl.sectionInset = UIEdgeInsetsMake(0, 24, 0, 24);
+    cv = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:fl];
+    cv.backgroundColor = [UIColor clearColor];
+    cv.showsHorizontalScrollIndicator = NO;
+    cv.dataSource = self; cv.delegate = self;
+    [cv registerClass:[CardCell class] forCellWithReuseIdentifier:@"c"];
+    [self addSubview:cv];
+    return self;
+}
+- (void)setItems:(NSArray<Track *> *)items { _items = [items copy]; [cv reloadData]; }
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    head.frame = CGRectMake(24, 0, self.bounds.size.width - 48, 28);
+    cv.frame = CGRectMake(0, 38, self.bounds.size.width, 196);
+}
+- (NSInteger)collectionView:(UICollectionView *)c numberOfItemsInSection:(NSInteger)s { return _items.count; }
+- (UICollectionViewCell *)collectionView:(UICollectionView *)c cellForItemAtIndexPath:(NSIndexPath *)ip {
+    CardCell *cell = [c dequeueReusableCellWithReuseIdentifier:@"c" forIndexPath:ip];
+    Track *tr = _items[ip.item];
+    cell.t.text = tr.title;
+    cell.s.text = tr.artist.length ? tr.artist : @"Unknown artist";
+    cell.rel = tr.rel;
+    cell.img.image = nil;
+    [[Engine shared] artForPath:tr.path maxDim:300 done:^(UIImage *i) {
+        if ([cell.rel isEqualToString:tr.rel]) cell.img.image = i;
+    }];
+    return cell;
+}
+- (void)collectionView:(UICollectionView *)c didSelectItemAtIndexPath:(NSIndexPath *)ip {
+    if (self.onTap) self.onTap(_items[ip.item]);
+}
+@end
+
+#pragma mark - Home
+
+@interface HomeVC : UIViewController
+@end
+
+@implementation HomeVC {
+    UIScrollView *sv;
+    UIImageView *hero;
+    UIView *dim, *fade;
+    CAGradientLayer *grad;
+    UILabel *contL, *titleL, *emptyL;
+    UIButton *playBtn;
+    ShelfView *recentShelf, *mostShelf;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor blackColor];
+    sv = [UIScrollView new];
+    sv.alwaysBounceVertical = YES;
+    sv.showsVerticalScrollIndicator = NO;
+    [self.view addSubview:sv];
+    hero = [UIImageView new];
+    hero.contentMode = UIViewContentModeScaleAspectFill;
+    hero.clipsToBounds = YES;
+    hero.backgroundColor = [UIColor colorWithRed:0.2 green:0.1 blue:0.15 alpha:1];
+    [sv addSubview:hero];
+    dim = [UIView new]; dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.35];
+    [sv addSubview:dim];
+    fade = [UIView new];
+    grad = [CAGradientLayer layer];
+    grad.colors = @[(id)[UIColor colorWithWhite:0 alpha:0].CGColor, (id)[UIColor blackColor].CGColor];
+    [fade.layer addSublayer:grad];
+    [sv addSubview:fade];
+
+    contL = [UILabel new]; contL.text = @"Continue"; contL.font = [UIFont boldSystemFontOfSize:17]; contL.textColor = WHITEA(0.6);
+    titleL = [UILabel new]; titleL.font = [UIFont boldSystemFontOfSize:30]; titleL.textColor = [UIColor whiteColor];
+    titleL.adjustsFontSizeToFitWidth = YES; titleL.minimumScaleFactor = 0.6;
+    [sv addSubview:contL]; [sv addSubview:titleL];
+
+    playBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+    playBtn.backgroundColor = WHITEA(0.28);
+    playBtn.layer.cornerRadius = 24;
+    [playBtn setTitle:@"Play" forState:UIControlStateNormal];
+    playBtn.titleLabel.font = [UIFont boldSystemFontOfSize:20];
+    playBtn.titleEdgeInsets = UIEdgeInsetsMake(0, 30, 0, 0);
+    IconView *pi = [IconView icon:IconPlay];
+    pi.frame = CGRectMake(22, 14, 20, 20);
+    [playBtn addSubview:pi];
+    [playBtn addTarget:self action:@selector(playTap) forControlEvents:UIControlEventTouchUpInside];
+    [sv addSubview:playBtn];
+
+    recentShelf = [[ShelfView alloc] initWithTitle:@"Recently Played"];
+    mostShelf = [[ShelfView alloc] initWithTitle:@"Most Played"];
+    void (^tap)(Track *) = ^(Track *t) { [[Engine shared] playTrack:t]; };
+    recentShelf.onTap = tap; mostShelf.onTap = tap;
+    [sv addSubview:recentShelf]; [sv addSubview:mostShelf];
+
+    emptyL = [UILabel new];
+    emptyL.numberOfLines = 0;
+    emptyL.textAlignment = NSTextAlignmentCenter;
+    emptyL.textColor = WHITEA(0.6);
+    emptyL.font = [UIFont systemFontOfSize:17];
+    emptyL.text = @"Your library is empty.\nOpen the Import tab to add songs.";
+    [sv addSubview:emptyL];
+
+    for (NSString *n in @[kTrack, kLib])
+        [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(refresh) name:n object:nil];
+    [self refresh];
+}
+- (void)playTap {
+    Engine *e = [Engine shared];
+    if (!e.isPlaying) [e togglePlay];
+    [gRoot showPlayer];
+}
+- (void)refresh {
+    Engine *e = [Engine shared];
+    Track *t = [e current];
+    BOOL has = e.tracks.count > 0;
+    contL.hidden = titleL.hidden = playBtn.hidden = !has;
+    emptyL.hidden = has;
+    titleL.text = t ? (t.artist.length ? [NSString stringWithFormat:@"%@ - %@", t.title, t.artist] : t.title) : @"";
+    hero.image = e.coverImg;
+    recentShelf.items = [e recentTracks];
+    mostShelf.items = [e mostPlayed];
+    [self.view setNeedsLayout];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGFloat W = self.view.bounds.size.width, H = self.view.bounds.size.height;
+    sv.frame = self.view.bounds;
+    CGFloat heroH = H * 0.6;
+    hero.frame = CGRectMake(0, 0, W, heroH);
+    dim.frame = hero.frame;
+    fade.frame = CGRectMake(0, H * 0.22, W, H * 0.42);
+    grad.frame = fade.bounds;
+    CGFloat y = H * 0.40;
+    contL.frame = CGRectMake(24, y, W - 48, 22);
+    titleL.frame = CGRectMake(24, y + 22, W - 48, 40);
+    playBtn.frame = CGRectMake(24, y + 72, 124, 48);
+    emptyL.frame = CGRectMake(24, H * 0.4, W - 48, 80);
+    CGFloat sy = H * 0.57;
+    BOOL r = recentShelf.items.count > 0, m = mostShelf.items.count > 0;
+    recentShelf.hidden = !r; mostShelf.hidden = !m;
+    recentShelf.frame = CGRectMake(0, sy, W, 236);
+    if (r) sy += 246;
+    mostShelf.frame = CGRectMake(0, sy, W, 236);
+    if (m) sy += 246;
+    sv.contentSize = CGSizeMake(W, MAX(sy + kBottomPad, H + 1));
+}
+@end
+
+#pragma mark - Library / Search list
+
+@interface TrackCell : UITableViewCell
+@property (nonatomic, strong) UIImageView *thumb;
+@property (nonatomic, copy) NSString *rel;
+@end
+@implementation TrackCell
+- (instancetype)initWithStyle:(UITableViewCellStyle)s reuseIdentifier:(NSString *)r {
+    self = [super initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:r];
+    self.backgroundColor = [UIColor clearColor];
+    self.selectionStyle = UITableViewCellSelectionStyleNone;
+    _thumb = [UIImageView new];
+    _thumb.contentMode = UIViewContentModeScaleAspectFill;
+    _thumb.clipsToBounds = YES;
+    _thumb.layer.cornerRadius = 8;
+    _thumb.backgroundColor = WHITEA(0.12);
+    [self.contentView addSubview:_thumb];
+    return self;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    _thumb.frame = CGRectMake(24, 7, 52, 52);
+    self.textLabel.frame = CGRectMake(92, 10, self.contentView.bounds.size.width - 110, 22);
+    self.detailTextLabel.frame = CGRectMake(92, 33, self.contentView.bounds.size.width - 110, 18);
+}
+@end
+
+@interface ListVC : UIViewController <UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate>
+@property (nonatomic) BOOL searchMode;
+@end
+
+@implementation ListVC {
+    UILabel *head, *sub;
+    UITextField *field;
+    UITableView *table;
+    NSArray<Track *> *shown;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor colorWithWhite:0.05 alpha:1];
+    head = [UILabel new];
+    head.text = self.searchMode ? @"Search" : @"Library";
+    head.font = [UIFont boldSystemFontOfSize:34]; head.textColor = [UIColor whiteColor];
+    [self.view addSubview:head];
+    sub = [UILabel new];
+    sub.font = [UIFont systemFontOfSize:14]; sub.textColor = WHITEA(0.55);
+    [self.view addSubview:sub];
+    if (self.searchMode) {
+        field = [UITextField new];
+        field.backgroundColor = WHITEA(0.12);
+        field.layer.cornerRadius = 14;
+        field.textColor = [UIColor whiteColor];
+        field.font = [UIFont systemFontOfSize:17];
+        field.attributedPlaceholder = [[NSAttributedString alloc] initWithString:@"Songs or artists" attributes:@{NSForegroundColorAttributeName: WHITEA(0.45)}];
+        field.clearButtonMode = UITextFieldViewModeWhileEditing;
+        field.returnKeyType = UIReturnKeySearch;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 14, 10)];
+        field.leftViewMode = UITextFieldViewModeAlways;
+        field.delegate = self;
+        [field addTarget:self action:@selector(refresh) forControlEvents:UIControlEventEditingChanged];
+        [self.view addSubview:field];
+    }
+    table = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
+    table.backgroundColor = [UIColor clearColor];
+    table.separatorStyle = UITableViewCellSeparatorStyleNone;
+    table.dataSource = self; table.delegate = self;
+    table.rowHeight = 66;
+    table.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    [self.view addSubview:table];
+    for (NSString *n in @[kTrack, kLib, kPlay])
+        [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(refresh) name:n object:nil];
+    [self refresh];
+}
+- (BOOL)textFieldShouldReturn:(UITextField *)f { [f resignFirstResponder]; return YES; }
+- (void)refresh {
+    NSArray *all = [Engine shared].tracks;
+    NSString *q = [field.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+    if (self.searchMode) {
+        if (q.length) {
+            NSMutableArray *r = [NSMutableArray new];
+            for (Track *t in all) {
+                if ([t.title rangeOfString:q options:NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch].location != NSNotFound ||
+                    [t.artist rangeOfString:q options:NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch].location != NSNotFound) [r addObject:t];
+            }
+            shown = r;
+            sub.text = [NSString stringWithFormat:@"%lu results", (unsigned long)r.count];
+        } else { shown = @[]; sub.text = @"Type to search your songs"; }
+    } else {
+        shown = all;
+        sub.text = [NSString stringWithFormat:@"%lu songs", (unsigned long)all.count];
+    }
+    [table reloadData];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGFloat W = self.view.bounds.size.width, H = self.view.bounds.size.height;
+    CGFloat y = MAX(self.view.safeAreaInsets.top, 20) + 12;
+    head.frame = CGRectMake(24, y, W - 48, 40); y += 42;
+    sub.frame = CGRectMake(24, y, W - 48, 18); y += 26;
+    if (field) { field.frame = CGRectMake(24, y, W - 48, 42); y += 52; }
+    table.frame = CGRectMake(0, y, W, H - y);
+    table.contentInset = UIEdgeInsetsMake(0, 0, kBottomPad, 0);
+    table.scrollIndicatorInsets = table.contentInset;
+}
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s { return shown.count; }
+- (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
+    TrackCell *c = [tv dequeueReusableCellWithIdentifier:@"t"];
+    if (!c) c = [[TrackCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"t"];
+    Track *t = shown[ip.row];
+    BOOL cur = [[[Engine shared] current].rel isEqualToString:t.rel];
+    c.textLabel.text = t.title;
+    c.textLabel.font = [UIFont systemFontOfSize:17 weight:cur ? UIFontWeightBold : UIFontWeightSemibold];
+    c.textLabel.textColor = cur ? ACCENT : [UIColor whiteColor];
+    c.detailTextLabel.text = t.artist.length ? t.artist : @"Unknown artist";
+    c.detailTextLabel.textColor = WHITEA(0.55);
+    c.rel = t.rel;
+    c.thumb.image = nil;
+    [[Engine shared] artForPath:t.path maxDim:120 done:^(UIImage *i) {
+        if ([c.rel isEqualToString:t.rel]) c.thumb.image = i;
+    }];
+    return c;
+}
+- (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
+    [field resignFirstResponder];
+    [[Engine shared] playTrack:shown[ip.row]];
+}
+- (BOOL)tableView:(UITableView *)tv canEditRowAtIndexPath:(NSIndexPath *)ip { return YES; }
+- (void)tableView:(UITableView *)tv commitEditingStyle:(UITableViewCellEditingStyle)st forRowAtIndexPath:(NSIndexPath *)ip {
+    if (st == UITableViewCellEditingStyleDelete) [[Engine shared] deleteTrack:shown[ip.row]];
+}
+@end
+
+#pragma mark - Import
+
+@interface ImportVC : UIViewController <UIDocumentPickerDelegate>
+@end
+
+@implementation ImportVC {
+    UIScrollView *sv;
+    UILabel *head, *statusL, *noteL;
+    NSMutableArray<UIButton *> *cards;
+    NSInteger mode; // 0 songs, 1 lyrics, 2 folder
+}
+- (UIButton *)cardTitle:(NSString *)t detail:(NSString *)d icon:(IconType)ic action:(SEL)a {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    b.backgroundColor = WHITEA(0.09);
+    b.layer.cornerRadius = 22;
+    [b addTarget:self action:a forControlEvents:UIControlEventTouchUpInside];
+    IconView *iv = [IconView icon:ic];
+    iv.frame = CGRectMake(20, 28, 30, 30);
+    [b addSubview:iv];
+    UILabel *tl = [UILabel new];
+    tl.text = t; tl.font = [UIFont boldSystemFontOfSize:19]; tl.textColor = [UIColor whiteColor];
+    tl.frame = CGRectMake(68, 14, 240, 24); tl.tag = 1;
+    UILabel *dl = [UILabel new];
+    dl.text = d; dl.font = [UIFont systemFontOfSize:13]; dl.textColor = WHITEA(0.55); dl.numberOfLines = 2;
+    dl.frame = CGRectMake(68, 38, 240, 36); dl.tag = 2;
+    [b addSubview:tl]; [b addSubview:dl];
+    [sv addSubview:b];
+    [cards addObject:b];
+    return b;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor colorWithWhite:0.05 alpha:1];
+    cards = [NSMutableArray new];
+    sv = [UIScrollView new];
+    sv.alwaysBounceVertical = YES;
+    [self.view addSubview:sv];
+    head = [UILabel new];
+    head.text = @"Import"; head.font = [UIFont boldSystemFontOfSize:34]; head.textColor = [UIColor whiteColor];
+    [sv addSubview:head];
+    [self cardTitle:@"Import songs" detail:@"Pick audio files. To add a whole folder: open it, tap Select, then Select All." icon:IconImport action:@selector(pickSongs)];
+    [self cardTitle:@"Import folder" detail:@"Choose a folder and import every song and lyric inside it (iOS 13 or later)." icon:IconLibrary action:@selector(pickFolder)];
+    [self cardTitle:@"Import lyrics (.lrc)" detail:@"Lyrics match a song when the file names are the same." icon:IconSearch action:@selector(pickLyrics)];
+    [self cardTitle:@"Rescan library" detail:@"Use after copying files into the app with Filza or Files." icon:IconHome action:@selector(rescan)];
+    statusL = [UILabel new];
+    statusL.font = [UIFont boldSystemFontOfSize:15]; statusL.textColor = ACCENT; statusL.numberOfLines = 0;
+    [sv addSubview:statusL];
+    noteL = [UILabel new];
+    noteL.font = [UIFont systemFontOfSize:12]; noteL.textColor = WHITEA(0.45); noteL.numberOfLines = 0;
+    noteL.text = [NSString stringWithFormat:@"Songs are stored inside the app, so they play offline. Jailbroken tip: copy files or whole folders with Filza into:\n%@\nSubfolders are scanned too.", DocsDir()];
+    [sv addSubview:noteL];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(updateStatus) name:kLib object:nil];
+    [self updateStatus];
+}
+- (void)updateStatus {
+    if (statusL.tag == 99) return;
+    statusL.text = [NSString stringWithFormat:@"%lu songs in your library", (unsigned long)[Engine shared].tracks.count];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGFloat W = self.view.bounds.size.width, H = self.view.bounds.size.height;
+    sv.frame = self.view.bounds;
+    CGFloat y = MAX(self.view.safeAreaInsets.top, 20) + 12;
+    head.frame = CGRectMake(24, y, W - 48, 40); y += 56;
+    for (UIButton *b in cards) {
+        b.frame = CGRectMake(24, y, W - 48, 84);
+        [b viewWithTag:1].frame = CGRectMake(68, 14, W - 48 - 84, 24);
+        [b viewWithTag:2].frame = CGRectMake(68, 38, W - 48 - 84, 36);
+        y += 96;
+    }
+    y += 6;
+    statusL.frame = CGRectMake(24, y, W - 48, 40);
+    y += 46;
+    CGSize ns = [noteL sizeThatFits:CGSizeMake(W - 48, CGFLOAT_MAX)];
+    noteL.frame = CGRectMake(24, y, W - 48, ns.height);
+    y += ns.height;
+    sv.contentSize = CGSizeMake(W, MAX(y + kBottomPad, H + 1));
+}
+- (void)present:(NSArray *)types open:(BOOL)open {
+    UIDocumentPickerViewController *p = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:types inMode:open ? UIDocumentPickerModeOpen : UIDocumentPickerModeImport];
+    if (!open) p.allowsMultipleSelection = YES;
+    p.delegate = self;
+    [self presentViewController:p animated:YES completion:nil];
+}
+- (void)pickSongs { mode = 0; [self present:@[@"public.audio"] open:NO]; }
+- (void)pickLyrics { mode = 1; [self present:@[@"public.item"] open:NO]; }
+- (void)pickFolder {
+    if (@available(iOS 13.0, *)) {
+        mode = 2;
+        [self present:@[@"public.folder"] open:YES];
+    } else {
+        UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Folders on iOS 12" message:@"iOS 12 cannot pick a folder directly.\n\nUse Import songs, open the folder, tap Select, then Select All.\n\nOn a jailbroken phone you can also copy the whole folder with Filza into the app\u2019s Documents folder, then tap Rescan library." preferredStyle:UIAlertControllerStyleAlert];
+        [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:a animated:YES completion:nil];
+    }
+}
+- (void)rescan { [[Engine shared] scanLibrary]; statusL.tag = 0; [self updateStatus]; }
+
+- (void)documentPicker:(UIDocumentPickerViewController *)c didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    statusL.tag = 99;
+    statusL.text = @"Importing\u2026";
+    NSInteger m = mode;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *docs = DocsDir();
+        NSInteger count = 0;
+        for (NSURL *u in urls) {
+            BOOL scoped = [u startAccessingSecurityScopedResource];
+            if (m == 2) {
+                NSString *root = [docs stringByAppendingPathComponent:u.lastPathComponent];
+                NSDirectoryEnumerator *en = [fm enumeratorAtURL:u includingPropertiesForKeys:@[NSURLIsDirectoryKey] options:NSDirectoryEnumerationSkipsHiddenFiles errorHandler:nil];
+                for (NSURL *f in en) {
+                    NSNumber *isDir = nil;
+                    [f getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
+                    if (isDir.boolValue) continue;
+                    NSString *ext = f.pathExtension;
+                    if (!IsAudioExt(ext) && ![ext.lowercaseString isEqualToString:@"lrc"]) continue;
+                    NSString *rel = f.path.length > u.path.length ? [f.path substringFromIndex:u.path.length + 1] : f.lastPathComponent;
+                    NSString *dest = [root stringByAppendingPathComponent:rel];
+                    [fm createDirectoryAtPath:dest.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+                    [fm removeItemAtPath:dest error:nil];
+                    if ([fm copyItemAtURL:f toURL:[NSURL fileURLWithPath:dest] error:nil]) count++;
+                }
+            } else {
+                NSString *dest = [docs stringByAppendingPathComponent:u.lastPathComponent];
+                [fm removeItemAtPath:dest error:nil];
+                if ([fm copyItemAtURL:u toURL:[NSURL fileURLWithPath:dest] error:nil]) count++;
+            }
+            if (scoped) [u stopAccessingSecurityScopedResource];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->statusL.tag = 0;
+            [[Engine shared] scanLibrary];
+            self->statusL.tag = 99;
+            self->statusL.text = [NSString stringWithFormat:@"Imported %ld file%@. %lu songs in your library.", (long)count, count == 1 ? @"" : @"s", (unsigned long)[Engine shared].tracks.count];
+        });
+    });
+}
+@end
+
+#pragma mark - Player
+
+@interface ProgressBar : UIControl
+@property (nonatomic) CGFloat value;
+@end
+@implementation ProgressBar {
+    UIView *trackV, *fillV;
+}
+- (instancetype)initWithFrame:(CGRect)f {
+    self = [super initWithFrame:f];
+    trackV = [UIView new]; trackV.backgroundColor = WHITEA(0.28); trackV.clipsToBounds = YES; trackV.userInteractionEnabled = NO;
+    fillV = [UIView new]; fillV.backgroundColor = [UIColor whiteColor];
+    [trackV addSubview:fillV];
+    [self addSubview:trackV];
+    return self;
+}
+- (void)setValue:(CGFloat)v { _value = MAX(0, MIN(1, v)); [self setNeedsLayout]; }
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat W = self.bounds.size.width, H = self.bounds.size.height;
+    trackV.frame = CGRectMake(0, (H - 10) / 2, W, 10);
+    trackV.layer.cornerRadius = 5;
+    fillV.frame = CGRectMake(0, 0, W * _value, 10);
+}
+- (void)update:(UITouch *)t {
+    CGFloat w = self.bounds.size.width;
+    if (w <= 0) return;
+    self.value = [t locationInView:self].x / w;
+    [self sendActionsForControlEvents:UIControlEventValueChanged];
+}
+- (BOOL)beginTrackingWithTouch:(UITouch *)t withEvent:(UIEvent *)e { [self update:t]; return YES; }
+- (BOOL)continueTrackingWithTouch:(UITouch *)t withEvent:(UIEvent *)e { [self update:t]; return YES; }
+- (void)endTrackingWithTouch:(UITouch *)t withEvent:(UIEvent *)e { [self sendActionsForControlEvents:UIControlEventTouchUpInside]; }
+@end
+
+@interface PlayerVC : UIViewController <UITableViewDataSource, UITableViewDelegate>
+@end
+
+@implementation PlayerVC {
+    UIImageView *coverView;
+    UILabel *placeholder, *titleL, *badgeL, *artistL, *curL, *durL, *lineL, *nextL;
+    UIView *fadeV, *grab, *card, *overlay;
+    CAGradientLayer *grad;
+    ProgressBar *bar;
+    UIButton *closeB, *heartB, *upB, *rwB, *playB, *fwB, *shufB, *sleepB, *repB, *downB;
+    UITableView *lyricsT;
+    NSInteger shownLine;
+}
+- (UIStatusBarStyle)preferredStatusBarStyle { return UIStatusBarStyleLightContent; }
+
+- (UILabel *)lbl:(CGFloat)sz bold:(BOOL)b color:(UIColor *)c {
+    UILabel *l = [UILabel new];
+    l.font = b ? [UIFont boldSystemFontOfSize:sz] : [UIFont systemFontOfSize:sz];
+    l.textColor = c;
+    [self.view addSubview:l];
+    return l;
+}
+- (UIButton *)pillBtn:(NSString *)t action:(SEL)a {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    [b setTitle:t forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    b.backgroundColor = WHITEA(0.16);
+    b.layer.cornerRadius = 15;
+    [b addTarget:self action:a forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:b];
+    return b;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    shownLine = -2;
+    coverView = [UIImageView new];
+    coverView.contentMode = UIViewContentModeScaleAspectFill;
+    coverView.clipsToBounds = YES;
+    coverView.userInteractionEnabled = YES;
+    [self.view addSubview:coverView];
+    placeholder = [UILabel new];
+    placeholder.text = @"\U0001F3B5"; placeholder.font = [UIFont systemFontOfSize:90]; placeholder.textAlignment = NSTextAlignmentCenter;
+    [coverView addSubview:placeholder];
+    UISwipeGestureRecognizer *sw = [[UISwipeGestureRecognizer alloc] initWithTarget:self action:@selector(close)];
+    sw.direction = UISwipeGestureRecognizerDirectionDown;
+    [self.view addGestureRecognizer:sw];
+
+    fadeV = [UIView new]; fadeV.userInteractionEnabled = NO;
+    grad = [CAGradientLayer layer];
+    [fadeV.layer addSublayer:grad];
+    [self.view addSubview:fadeV];
+    grab = [UIView new]; grab.backgroundColor = WHITEA(0.6); grab.layer.cornerRadius = 2.5;
+    [self.view addSubview:grab];
+    closeB = [UIButton buttonWithType:UIButtonTypeCustom];
+    [closeB addTarget:self action:@selector(close) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:closeB];
+
+    titleL = [self lbl:28 bold:YES color:[UIColor whiteColor]];
+    titleL.adjustsFontSizeToFitWidth = YES; titleL.minimumScaleFactor = 0.6;
+    badgeL = [self lbl:11 bold:YES color:WHITEA(0.85)];
+    badgeL.textAlignment = NSTextAlignmentCenter;
+    badgeL.layer.borderColor = WHITEA(0.7).CGColor; badgeL.layer.borderWidth = 1.5; badgeL.layer.cornerRadius = 6;
+    artistL = [self lbl:19 bold:YES color:WHITEA(0.6)];
+    heartB = IconBtn(self.view, IconHeart, self, @selector(favTap));
+    upB = IconBtn(self.view, IconChevUp, self, @selector(showLyrics));
+    for (UIButton *b in @[heartB, upB]) { b.backgroundColor = WHITEA(0.18); b.layer.cornerRadius = 22; }
+
+    bar = [ProgressBar new];
+    [bar addTarget:self action:@selector(scrub) forControlEvents:UIControlEventValueChanged];
+    [bar addTarget:self action:@selector(seeked) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:bar];
+    curL = [self lbl:14 bold:NO color:WHITEA(0.75)];
+    durL = [self lbl:14 bold:NO color:WHITEA(0.75)];
+    durL.textAlignment = NSTextAlignmentRight;
+
+    rwB = IconBtn(self.view, IconRewind, self, @selector(prevTap));
+    playB = IconBtn(self.view, IconPause, self, @selector(playTap));
+    fwB = IconBtn(self.view, IconForward, self, @selector(nextTap));
+    shufB = [self pillBtn:@"Shuffle" action:@selector(shufTap)];
+    sleepB = [self pillBtn:@"Sleep: off" action:@selector(sleepTap)];
+    repB = [self pillBtn:@"Repeat" action:@selector(repTap)];
+
+    card = [UIView new];
+    card.backgroundColor = WHITEA(0.14);
+    card.layer.cornerRadius = 30;
+    [card addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(showLyrics)]];
+    [self.view addSubview:card];
+    lineL = [UILabel new]; lineL.font = [UIFont boldSystemFontOfSize:22]; lineL.textColor = [UIColor whiteColor]; lineL.numberOfLines = 2;
+    nextL = [UILabel new]; nextL.font = [UIFont boldSystemFontOfSize:17]; nextL.textColor = WHITEA(0.5); nextL.numberOfLines = 1;
+    [card addSubview:lineL]; [card addSubview:nextL];
+
+    overlay = [UIView new];
+    overlay.hidden = YES;
+    [self.view addSubview:overlay];
+    lyricsT = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
+    lyricsT.backgroundColor = [UIColor clearColor];
+    lyricsT.separatorStyle = UITableViewCellSeparatorStyleNone;
+    lyricsT.dataSource = self; lyricsT.delegate = self;
+    lyricsT.rowHeight = UITableViewAutomaticDimension;
+    lyricsT.estimatedRowHeight = 50;
+    lyricsT.showsVerticalScrollIndicator = NO;
+    [overlay addSubview:lyricsT];
+    downB = IconBtn(overlay, IconChevDown, self, @selector(hideLyrics));
+    downB.backgroundColor = WHITEA(0.18); downB.layer.cornerRadius = 22;
+
+    for (NSString *n in @[kTrack, kPlay])
+        [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(refresh) name:n object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(onTick) name:kTick object:nil];
+    [self refresh];
+}
+
+- (void)refresh {
+    Engine *e = [Engine shared];
+    Track *t = [e current];
+    titleL.text = t ? t.title : @"Nothing playing";
+    artistL.text = t ? (t.artist.length ? t.artist : @"Unknown artist") : @"";
+    badgeL.text = t.ext.length ? t.ext.uppercaseString : @"";
+    badgeL.hidden = !t.ext.length;
+    UIImage *img = e.coverImg;
+    coverView.image = img;
+    coverView.backgroundColor = ACCENT;
+    placeholder.hidden = (img != nil);
+    UIColor *bg = AvgColor(img);
+    self.view.backgroundColor = bg;
+    overlay.backgroundColor = [bg colorWithAlphaComponent:0.97];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    grad.colors = @[(id)[bg colorWithAlphaComponent:0].CGColor, (id)bg.CGColor];
+    [CATransaction commit];
+    SetIcon(heartB, [e isFav:t] ? IconHeartFill : IconHeart);
+    SetIcon(playB, e.isPlaying ? IconPause : IconPlay);
+    shufB.backgroundColor = e.shuffleOn ? WHITEA(0.4) : WHITEA(0.16);
+    repB.backgroundColor = e.repeatMode ? WHITEA(0.4) : WHITEA(0.16);
+    [repB setTitle:(e.repeatMode == 2 ? @"Repeat 1" : @"Repeat") forState:UIControlStateNormal];
+    [sleepB setTitle:(e.sleepMin ? [NSString stringWithFormat:@"Sleep: %ldm", (long)e.sleepMin] : @"Sleep: off") forState:UIControlStateNormal];
+    sleepB.backgroundColor = e.sleepMin ? WHITEA(0.4) : WHITEA(0.16);
+    shownLine = -2;
+    [lyricsT reloadData];
+    [self.view setNeedsLayout];
+    [self onTick];
+}
+
+- (void)onTick {
+    Engine *e = [Engine shared];
+    AVAudioPlayer *p = e.player;
+    if (!p) return;
+    if (!bar.tracking) {
+        bar.value = p.duration > 0 ? p.currentTime / p.duration : 0;
+        curL.text = Fmt(p.currentTime);
+    }
+    durL.text = Fmt(p.duration);
+    if (e.activeLine != shownLine) {
+        shownLine = e.activeLine;
+        if (!e.lines.count) { lineL.text = @"No lyrics"; nextL.text = @"Add a .lrc with the same name"; lineL.alpha = 0.6; }
+        else {
+            lineL.alpha = 1;
+            lineL.text = shownLine >= 0 ? e.lines[shownLine].text : @"\u266A";
+            nextL.text = (shownLine + 1 < (NSInteger)e.lines.count) ? e.lines[shownLine + 1].text : @"";
+        }
+        if (!overlay.hidden) {
+            [lyricsT reloadData];
+            if (shownLine >= 0) [lyricsT scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:shownLine inSection:0] atScrollPosition:UITableViewScrollPositionMiddle animated:YES];
+        }
+    }
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGFloat W = self.view.bounds.size.width, H = self.view.bounds.size.height;
+    CGFloat top = MAX(self.view.safeAreaInsets.top, 20), bot = self.view.safeAreaInsets.bottom;
+    CGFloat coverH = H * 0.52;
+    coverView.frame = CGRectMake(0, 0, W, coverH);
+    placeholder.frame = coverView.bounds;
+    fadeV.frame = CGRectMake(0, coverH * 0.5, W, coverH * 0.5 + 1);
+    grad.frame = fadeV.bounds;
+    grab.frame = CGRectMake(W / 2 - 30, top + 4, 60, 5);
+    closeB.frame = CGRectMake(W / 2 - 70, top - 8, 140, 34);
+    CGFloat ty = coverH - 34;
+    PlaceBtn(upB, CGRectMake(W - 24 - 44, ty - 2, 44, 44), 11);
+    PlaceBtn(heartB, CGRectMake(W - 24 - 44 - 10 - 44, ty - 2, 44, 44), 11);
+    CGFloat maxTitle = CGRectGetMinX(heartB.frame) - 24 - 8;
+    badgeL.font = [UIFont boldSystemFontOfSize:11];
+    CGFloat bw = badgeL.hidden ? 0 : [badgeL.text sizeWithAttributes:@{NSFontAttributeName: badgeL.font}].width + 14;
+    CGFloat tw = [titleL.text sizeWithAttributes:@{NSFontAttributeName: [UIFont boldSystemFontOfSize:28]}].width;
+    tw = MIN(tw, maxTitle - bw - (bw ? 8 : 0));
+    titleL.frame = CGRectMake(24, ty, tw, 40);
+    badgeL.frame = CGRectMake(24 + tw + 8, ty + 10, bw, 22);
+    artistL.frame = CGRectMake(24, ty + 40, W - 48, 24);
+    CGFloat by = ty + 78;
+    bar.frame = CGRectMake(24, by, W - 48, 24);
+    curL.frame = CGRectMake(24, by + 26, 80, 18);
+    durL.frame = CGRectMake(W - 24 - 80, by + 26, 80, 18);
+    CGFloat cy = by + 84;
+    PlaceBtn(rwB, CGRectMake(W * 0.22 - 40, cy - 30, 80, 60), 14);
+    PlaceBtn(playB, CGRectMake(W * 0.5 - 40, cy - 30, 80, 60), 12);
+    PlaceBtn(fwB, CGRectMake(W * 0.78 - 40, cy - 30, 80, 60), 14);
+    CGFloat ry = cy + 42;
+    shufB.frame = CGRectMake(W / 2 - 138, ry, 84, 30);
+    sleepB.frame = CGRectMake(W / 2 - 42, ry, 84, 30);
+    repB.frame = CGRectMake(W / 2 + 54, ry, 84, 30);
+    CGFloat cardH = 100;
+    CGFloat cardY = MAX(ry + 40, H - bot - 14 - cardH);
+    card.frame = CGRectMake(20, cardY, W - 40, MIN(cardH, H - cardY + 40));
+    lineL.frame = CGRectMake(22, 18, card.bounds.size.width - 44, 30);
+    nextL.frame = CGRectMake(22, 54, card.bounds.size.width - 44, 22);
+    overlay.frame = self.view.bounds;
+    lyricsT.frame = CGRectMake(0, top + 50, W, H - top - 50);
+    lyricsT.contentInset = UIEdgeInsetsMake(60, 0, H / 2, 0);
+    PlaceBtn(downB, CGRectMake(W - 24 - 44, top + 4, 44, 44), 11);
+}
+
+- (void)close { [self dismissViewControllerAnimated:YES completion:nil]; }
+- (void)playTap { [[Engine shared] togglePlay]; }
+- (void)nextTap { [[Engine shared] next]; }
+- (void)prevTap { [[Engine shared] prev]; }
+- (void)favTap { Engine *e = [Engine shared]; [e toggleFav:[e current]]; }
+- (void)shufTap { Engine *e = [Engine shared]; e.shuffleOn = !e.shuffleOn; [self refresh]; }
+- (void)repTap { Engine *e = [Engine shared]; e.repeatMode = (e.repeatMode + 1) % 3; [self refresh]; }
+- (void)sleepTap { [[Engine shared] cycleSleep]; }
+- (void)scrub { AVAudioPlayer *p = [Engine shared].player; curL.text = Fmt(bar.value * p.duration); }
+- (void)seeked { AVAudioPlayer *p = [Engine shared].player; if (p) [[Engine shared] seek:bar.value * p.duration]; }
+- (void)showLyrics { overlay.hidden = NO; shownLine = -2; [lyricsT reloadData]; [self onTick]; }
+- (void)hideLyrics { overlay.hidden = YES; }
+
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s { return MAX((NSInteger)[Engine shared].lines.count, 1); }
+- (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
+    UITableViewCell *c = [tv dequeueReusableCellWithIdentifier:@"l"];
+    if (!c) {
+        c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"l"];
+        c.backgroundColor = [UIColor clearColor];
+        c.selectionStyle = UITableViewCellSelectionStyleNone;
+        c.textLabel.numberOfLines = 0;
+    }
+    Engine *e = [Engine shared];
+    if (!e.lines.count) {
+        c.textLabel.text = @"No lyrics for this song.\nAdd a .lrc file with the same name.";
+        c.textLabel.font = [UIFont systemFontOfSize:16];
+        c.textLabel.textColor = WHITEA(0.65);
+    } else {
+        BOOL on = (ip.row == e.activeLine);
+        c.textLabel.text = e.lines[ip.row].text;
+        c.textLabel.font = [UIFont boldSystemFontOfSize:on ? 30 : 26];
+        c.textLabel.textColor = on ? [UIColor whiteColor] : WHITEA(0.4);
+    }
+    c.textLabel.textAlignment = NSTextAlignmentLeft;
+    return c;
+}
+- (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
+    Engine *e = [Engine shared];
+    if (e.lines.count) [e seek:e.lines[ip.row].t];
+}
+@end
+
+#pragma mark - Root
+
+@implementation RootVC {
+    NSMutableArray<UIViewController *> *pages;
+    TabBarView *tabBar;
+    MiniPlayer *mini;
+}
+- (UIStatusBarStyle)preferredStatusBarStyle { return UIStatusBarStyleLightContent; }
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    gRoot = self;
+    self.view.backgroundColor = [UIColor blackColor];
+    ListVC *search = [ListVC new]; search.searchMode = YES;
+    ListVC *lib = [ListVC new];
+    pages = [NSMutableArray arrayWithObjects:[HomeVC new], search, lib, [ImportVC new], nil];
+    for (UIViewController *p in pages) {
+        [self addChildViewController:p];
+        [self.view addSubview:p.view];
+        [p didMoveToParentViewController:self];
+        p.view.hidden = YES;
+    }
+    pages[0].view.hidden = NO;
+    mini = [[MiniPlayer alloc] initWithFrame:CGRectZero];
+    mini.hidden = YES;
+    [self.view addSubview:mini];
+    tabBar = [[TabBarView alloc] initWithFrame:CGRectZero];
+    __weak RootVC *ws = self;
+    tabBar.onSelect = ^(NSInteger i) { [ws select:i]; };
+    [self.view addSubview:tabBar];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(updateMini) name:kTrack object:nil];
+    [[Engine shared] scanLibrary];
+    [self updateMini];
+}
+- (void)select:(NSInteger)i {
+    for (NSInteger k = 0; k < (NSInteger)pages.count; k++) pages[k].view.hidden = (k != i);
+}
+- (void)updateMini {
+    mini.hidden = ([Engine shared].current == nil);
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGFloat W = self.view.bounds.size.width, H = self.view.bounds.size.height;
+    CGFloat bot = MAX(self.view.safeAreaInsets.bottom, 10);
+    for (UIViewController *p in pages) p.view.frame = self.view.bounds;
+    tabBar.frame = CGRectMake(16, H - 64 - bot - 4, W - 32, 64);
+    mini.frame = CGRectMake(16, tabBar.frame.origin.y - 8 - 58, W - 32, 58);
+}
+- (void)showPlayer {
+    if (self.presentedViewController) return;
+    PlayerVC *p = [PlayerVC new];
+    p.modalPresentationStyle = UIModalPresentationFullScreen;
+    [self presentViewController:p animated:YES completion:nil];
+}
+@end
+
+#pragma mark - app
+
+@interface AppDelegate : UIResponder <UIApplicationDelegate>
+@property (nonatomic, strong) UIWindow *window;
+@end
+
+@implementation AppDelegate
+- (BOOL)application:(UIApplication *)a didFinishLaunchingWithOptions:(NSDictionary *)o {
+    self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+    self.window.rootViewController = [RootVC new];
+    [self.window makeKeyAndVisible];
+    return YES;
+}
+@end
+
+int main(int argc, char *argv[]) {
+    @autoreleasepool {
+        return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
+    }
+}
