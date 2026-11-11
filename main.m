@@ -1563,13 +1563,13 @@ static __weak RootVC *gRoot;
     [self.view addSubview:mini];
     tabBar = [[TabBarView alloc] initWithFrame:CGRectZero];
     __weak RootVC *ws = self;
-    tabBar.onSelect = ^(NSInteger i) { [ws select:i]; };
+    tabBar.onSelect = ^(NSInteger i) { [ws selectTab:i]; };
     [self.view addSubview:tabBar];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(updateMini) name:kTrack object:nil];
     [[Engine shared] scanLibrary];
     [self updateMini];
 }
-- (void)select:(NSInteger)i {
+- (void)selectTab:(NSInteger)i {
     for (NSInteger k = 0; k < (NSInteger)pages.count; k++) pages[k].view.hidden = (k != i);
 }
 - (void)updateMini {
