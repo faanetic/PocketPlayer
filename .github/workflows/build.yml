@@ -1,0 +1,30 @@
+name: Build IPA
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build unsigned IPA
+        run: |
+          set -e
+          APP=build/Pocket.app
+          mkdir -p "$APP"
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=12.0 \
+            -isysroot "$SDK" -fobjc-arc -Wno-deprecated-declarations \
+            -framework UIKit -framework Foundation -framework AVFoundation -framework MediaPlayer -framework QuartzCore -framework CoreGraphics \
+            -o "$APP/Pocket" main.m
+          cp Info.plist "$APP/Info.plist"
+          xcrun ibtool --compile "$APP/LaunchScreen.storyboardc" LaunchScreen.storyboard || echo "ibtool failed, continuing"
+          brew install ldid || true
+          ldid -S "$APP/Pocket" || true
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry PocketPlayer.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PocketPlayer-ipa
+          path: PocketPlayer.ipa
