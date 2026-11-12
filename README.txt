@@ -1,13 +1,13 @@
-POCKET PLAYER v3 - Home screen redesign (based on your fixed v2 project)
+POCKET PLAYER v4
 
-Changes (Home tab + mini player only):
-- Hero: blurred cover background, sharp cover art centered, "Continue / Now playing", title, Play pill.
-- Swipe the hero left: "Random plays" (gacha) card. Tap "roll!!" -> covers shuffle, a random song is played.
-- Recently Played: smaller rounded cards with chevron header.
-- Most Played: numbered list (3 rows per page, swipe sideways), "..." menu (Play, Favorite).
-- Mini player now has play + next buttons.
-- Small logo top-left, hero fades/parallax when scrolling.
+Changes vs v3:
+- Play / next / previous icons are drawn square (no more squashed look), in the mini player and the full player.
+- Lyrics are read from inside the MP3 (ID3 USLT, SYLT, TXXX) - no .lrc needed.
+  Synced lyrics (LRC text or SYLT) highlight in time; plain lyrics are shown as a scrolling text.
+  A .lrc file next to the song still takes priority.
+- Shuffle / Sleep timer / Repeat are icons (sleep shows minutes in a small badge, repeat-one shows a 1).
+- Hero swipe (Continue <-> Random plays) now animates with your finger: fade, parallax, tiles fly in.
+- New app icon (AppIcon*.png files, listed in Info.plist). AppIcon-1024.png is the master file.
 
-Build: upload main.m, Info.plist, LaunchScreen.storyboard and .github/workflows/build.yml to your GitHub repo
-(same as before) -> Actions -> download PocketPlayer-ipa.
-Your earlier fix is kept: select: renamed to selectTab:.
+Build: upload ALL files in this folder (main.m, Info.plist, LaunchScreen.storyboard, AppIcon*.png,
+.github/workflows/build.yml) to your GitHub repo, run Actions, download PocketPlayer-ipa.

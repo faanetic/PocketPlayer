@@ -69,6 +69,111 @@ static UIColor *AvgColor(UIImage *img) {
 @implementation Line
 @end
 
+#pragma mark - embedded lyrics (ID3v2.3 / 2.4)
+
+static NSString *ID3Text(const uint8_t *b, NSUInteger len, uint8_t enc) {
+    if (len == 0) return @"";
+    NSStringEncoding e = NSISOLatin1StringEncoding;
+    if (enc == 3) e = NSUTF8StringEncoding;
+    else if (enc == 2) e = NSUTF16BigEndianStringEncoding;
+    else if (enc == 1) {
+        e = NSUTF16LittleEndianStringEncoding;
+        if (len >= 2 && b[0] == 0xFE && b[1] == 0xFF) { e = NSUTF16BigEndianStringEncoding; b += 2; len -= 2; }
+        else if (len >= 2 && b[0] == 0xFF && b[1] == 0xFE) { b += 2; len -= 2; }
+    }
+    NSString *s = [[NSString alloc] initWithBytes:b length:len encoding:e];
+    return s ?: @"";
+}
+
+static NSUInteger ID3Term(const uint8_t *b, NSUInteger len, uint8_t enc, NSUInteger *tlen) {
+    if (enc == 1 || enc == 2) {
+        *tlen = 2;
+        for (NSUInteger i = 0; i + 1 < len; i += 2) if (b[i] == 0 && b[i + 1] == 0) return i;
+    } else {
+        *tlen = 1;
+        for (NSUInteger i = 0; i < len; i++) if (b[i] == 0) return i;
+    }
+    return len;
+}
+
+static NSUInteger ID3Synch(const uint8_t *b) { return ((b[0] & 0x7F) << 21) | ((b[1] & 0x7F) << 14) | ((b[2] & 0x7F) << 7) | (b[3] & 0x7F); }
+static NSUInteger ID3Be32(const uint8_t *b) { return ((NSUInteger)b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]; }
+
+// Returns @{@"text": NSString, @"sylt": NSArray<Line *>} (keys only when found)
+static NSDictionary *ReadEmbeddedLyrics(NSString *path) {
+    NSData *data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+    const uint8_t *b = data.bytes;
+    NSUInteger n = data.length;
+    NSMutableDictionary *out = [NSMutableDictionary new];
+    if (n < 10 || b[0] != 'I' || b[1] != 'D' || b[2] != '3') return out;
+    uint8_t ver = b[3];
+    if (ver != 3 && ver != 4) return out;
+    NSUInteger tagEnd = MIN(n, ID3Synch(b + 6) + 10);
+    NSUInteger pos = 10;
+    if (b[5] & 0x40) pos += (ver == 4) ? ID3Synch(b + pos) : ID3Be32(b + pos) + 4;
+    NSString *best = nil;
+    while (pos + 10 <= tagEnd) {
+        char fid[5] = {(char)b[pos], (char)b[pos + 1], (char)b[pos + 2], (char)b[pos + 3], 0};
+        if (fid[0] == 0) break;
+        NSUInteger fs = (ver == 4) ? ID3Synch(b + pos + 4) : ID3Be32(b + pos + 4);
+        uint16_t fl = (uint16_t)((b[pos + 8] << 8) | b[pos + 9]);
+        NSUInteger d = pos + 10;
+        if (fs == 0 || d + fs > tagEnd) break;
+        const uint8_t *body = b + d;
+        NSUInteger blen = fs;
+        BOOL bad = NO;
+        if (ver == 4) {
+            if (fl & 0x0001) { if (blen < 4) bad = YES; else { body += 4; blen -= 4; } }
+            if (fl & 0x000C) bad = YES;
+        } else if (fl & 0x00C0) bad = YES;
+        if (!bad && blen > 5) {
+            if (!strcmp(fid, "USLT")) {
+                uint8_t enc = body[0];
+                NSUInteger tl, di = ID3Term(body + 4, blen - 4, enc, &tl);
+                NSUInteger ts = 4 + di + tl;
+                if (ts < blen) {
+                    NSString *t = ID3Text(body + ts, blen - ts, enc);
+                    if (t.length > best.length) best = t;
+                }
+            } else if (!strcmp(fid, "TXXX")) {
+                uint8_t enc = body[0];
+                NSUInteger tl, di = ID3Term(body + 1, blen - 1, enc, &tl);
+                NSString *desc = [ID3Text(body + 1, di, enc) uppercaseString];
+                if ([desc isEqualToString:@"USLT"] || [desc isEqualToString:@"LYRICS"] || [desc isEqualToString:@"UNSYNCEDLYRICS"] || [desc isEqualToString:@"UNSYNCED LYRICS"]) {
+                    NSUInteger ts = 1 + di + tl;
+                    if (ts < blen) {
+                        NSString *t = ID3Text(body + ts, blen - ts, enc);
+                        if (t.length > best.length) best = t;
+                    }
+                }
+            } else if (!strcmp(fid, "SYLT") && !out[@"sylt"] && blen > 7) {
+                uint8_t enc = body[0], tsf = body[4];
+                NSUInteger tl, di = ID3Term(body + 6, blen - 6, enc, &tl);
+                NSUInteger q = 6 + di + tl;
+                NSMutableArray<Line *> *ls = [NSMutableArray new];
+                while (q < blen && tsf == 2) {
+                    NSUInteger tl2, ti = ID3Term(body + q, blen - q, enc, &tl2);
+                    if (ti >= blen - q) break;
+                    NSUInteger r = q + ti + tl2;
+                    if (r + 4 > blen) break;
+                    NSString *txt = [ID3Text(body + q, ti, enc) stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                    if (txt.length) {
+                        Line *l = [Line new];
+                        l.t = ID3Be32(body + r) / 1000.0;
+                        l.text = txt;
+                        [ls addObject:l];
+                    }
+                    q = r + 4;
+                }
+                if (ls.count) out[@"sylt"] = ls;
+            }
+        }
+        pos = d + fs;
+    }
+    if (best.length) out[@"text"] = best;
+    return out;
+}
+
 #pragma mark - engine
 
 @interface Engine : NSObject <AVAudioPlayerDelegate>
@@ -77,6 +182,7 @@ static UIColor *AvgColor(UIImage *img) {
 @property (nonatomic, strong) AVAudioPlayer *player;
 @property (nonatomic, strong) NSArray<Line *> *lines;
 @property (nonatomic) NSInteger activeLine;
+@property (nonatomic) BOOL lyricsSynced;
 @property (nonatomic, strong) UIImage *coverImg;
 @property (nonatomic) BOOL shuffleOn;
 @property (nonatomic) NSInteger repeatMode, sleepMin;
@@ -405,8 +511,10 @@ static UIColor *AvgColor(UIImage *img) {
     if (!_player) return;
     NSInteger a = -1;
     NSTimeInterval t = _player.currentTime;
-    for (NSInteger i = 0; i < (NSInteger)_lines.count; i++) {
-        if (_lines[i].t <= t + 0.2) a = i; else break;
+    if (_lyricsSynced) {
+        for (NSInteger i = 0; i < (NSInteger)_lines.count; i++) {
+            if (_lines[i].t <= t + 0.2) a = i; else break;
+        }
     }
     _activeLine = a;
     Post(kTick);
@@ -423,14 +531,7 @@ static UIColor *AvgColor(UIImage *img) {
     return nil;
 }
 
-- (void)loadLyrics:(Track *)t {
-    _lines = nil; _activeLine = -1;
-    NSString *p = [self lrcPathFor:t.path];
-    if (!p) return;
-    NSStringEncoding enc;
-    NSString *s = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
-    if (!s) s = [NSString stringWithContentsOfFile:p usedEncoding:&enc error:nil];
-    if (!s) return;
+- (NSArray<Line *> *)parseLRC:(NSString *)s {
     NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"\\[(\\d+):(\\d+(?:\\.\\d+)?)\\]" options:0 error:nil];
     NSMutableArray<Line *> *out = [NSMutableArray new];
     [s enumerateLinesUsingBlock:^(NSString *ln, BOOL *stop) {
@@ -448,7 +549,54 @@ static UIColor *AvgColor(UIImage *img) {
     [out sortUsingComparator:^NSComparisonResult(Line *a, Line *b) {
         return a.t < b.t ? NSOrderedAscending : (a.t > b.t ? NSOrderedDescending : NSOrderedSame);
     }];
-    _lines = out;
+    return out;
+}
+
+// Plain (unsynced) lyrics: drop [ti:]/[ar:]/[by:] header lines, keep paragraph breaks
+- (NSArray<Line *> *)plainLines:(NSString *)s {
+    NSRegularExpression *meta = [NSRegularExpression regularExpressionWithPattern:@"^\\[[A-Za-z]+:.*\\]$" options:0 error:nil];
+    NSMutableArray<Line *> *out = [NSMutableArray new];
+    __block BOOL lastBlank = YES;
+    [s enumerateLinesUsingBlock:^(NSString *ln, BOOL *stop) {
+        NSString *t = [ln stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (t.length && [meta numberOfMatchesInString:t options:0 range:NSMakeRange(0, t.length)] > 0) return;
+        if (!t.length) { if (lastBlank) return; lastBlank = YES; } else lastBlank = NO;
+        Line *l = [Line new];
+        l.t = -1;
+        l.text = t;
+        [out addObject:l];
+    }];
+    while (out.count && out.lastObject.text.length == 0) [out removeLastObject];
+    return out;
+}
+
+- (void)loadLyrics:(Track *)t {
+    _lines = nil; _activeLine = -1; _lyricsSynced = NO;
+    NSString *text = nil;
+    // 1) a .lrc file next to the song wins
+    NSString *p = [self lrcPathFor:t.path];
+    if (p) {
+        NSStringEncoding enc;
+        text = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
+        if (!text) text = [NSString stringWithContentsOfFile:p usedEncoding:&enc error:nil];
+    }
+    // 2) lyrics embedded in the file's ID3 tag (USLT / SYLT / TXXX)
+    if (!text.length) {
+        NSDictionary *emb = ReadEmbeddedLyrics(t.path);
+        NSArray<Line *> *sylt = emb[@"sylt"];
+        if (sylt.count) { _lines = sylt; _lyricsSynced = YES; return; }
+        text = emb[@"text"];
+    }
+    // 3) whatever AVFoundation can find (m4a and others)
+    if (!text.length) {
+        AVURLAsset *a = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:t.path] options:nil];
+        text = a.lyrics;
+    }
+    if (!text.length) return;
+    NSArray<Line *> *syn = [self parseLRC:text];
+    if (syn.count >= 3) { _lines = syn; _lyricsSynced = YES; return; }
+    NSArray<Line *> *plain = [self plainLines:text];
+    if (plain.count) _lines = plain;
 }
 
 #pragma mark lock screen
@@ -501,7 +649,8 @@ static UIColor *AvgColor(UIImage *img) {
 typedef NS_ENUM(NSInteger, IconType) {
     IconHome, IconSearch, IconLibrary, IconImport, IconRewind, IconForward,
     IconPause, IconPlay, IconHeart, IconHeartFill, IconChevUp, IconChevDown,
-    IconChevRight, IconDice, IconLogo, IconDots
+    IconChevRight, IconDice, IconLogo, IconDots,
+    IconShuffle, IconMoon, IconRepeat, IconRepeatOne
 };
 
 @interface IconView : UIView
@@ -674,7 +823,59 @@ typedef NS_ENUM(NSInteger, IconType) {
             [p addLineToPoint:CGPointMake(x + w * 0.2, y + h * 0.9)];
             [p closePath];
             p.lineWidth = w * 0.13;
+            [p fill]; [p stroke];
+            break;
+        }
+        case IconShuffle: {
+            [p moveToPoint:CGPointMake(x, y + h * 0.72)];
+            [p addLineToPoint:CGPointMake(x + w * 0.25, y + h * 0.72)];
+            [p addCurveToPoint:CGPointMake(x + w * 0.7, y + h * 0.28) controlPoint1:CGPointMake(x + w * 0.5, y + h * 0.72) controlPoint2:CGPointMake(x + w * 0.45, y + h * 0.28)];
+            [p addLineToPoint:CGPointMake(x + w * 0.88, y + h * 0.28)];
+            [p moveToPoint:CGPointMake(x + w * 0.74, y + h * 0.12)];
+            [p addLineToPoint:CGPointMake(x + w * 0.92, y + h * 0.28)];
+            [p addLineToPoint:CGPointMake(x + w * 0.74, y + h * 0.44)];
+            [p moveToPoint:CGPointMake(x, y + h * 0.28)];
+            [p addLineToPoint:CGPointMake(x + w * 0.25, y + h * 0.28)];
+            [p addCurveToPoint:CGPointMake(x + w * 0.7, y + h * 0.72) controlPoint1:CGPointMake(x + w * 0.5, y + h * 0.28) controlPoint2:CGPointMake(x + w * 0.45, y + h * 0.72)];
+            [p addLineToPoint:CGPointMake(x + w * 0.88, y + h * 0.72)];
+            [p moveToPoint:CGPointMake(x + w * 0.74, y + h * 0.56)];
+            [p addLineToPoint:CGPointMake(x + w * 0.92, y + h * 0.72)];
+            [p addLineToPoint:CGPointMake(x + w * 0.74, y + h * 0.88)];
             [p stroke];
+            break;
+        }
+        case IconMoon: {
+            CGContextRef c = UIGraphicsGetCurrentContext();
+            CGContextSaveGState(c);
+            [[UIBezierPath bezierPathWithOvalInRect:b] fill];
+            CGContextSetBlendMode(c, kCGBlendModeClear);
+            CGFloat r = w * 0.4;
+            [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(x + w * 0.36, y - h * 0.06, r * 2, r * 2)] fill];
+            CGContextRestoreGState(c);
+            break;
+        }
+        case IconRepeat:
+        case IconRepeatOne: {
+            [p moveToPoint:CGPointMake(x + w * 0.1, y + h * 0.52)];
+            [p addLineToPoint:CGPointMake(x + w * 0.1, y + h * 0.4)];
+            [p addQuadCurveToPoint:CGPointMake(x + w * 0.24, y + h * 0.26) controlPoint:CGPointMake(x + w * 0.1, y + h * 0.26)];
+            [p addLineToPoint:CGPointMake(x + w * 0.82, y + h * 0.26)];
+            [p moveToPoint:CGPointMake(x + w * 0.68, y + h * 0.1)];
+            [p addLineToPoint:CGPointMake(x + w * 0.86, y + h * 0.26)];
+            [p addLineToPoint:CGPointMake(x + w * 0.68, y + h * 0.42)];
+            [p moveToPoint:CGPointMake(x + w * 0.9, y + h * 0.48)];
+            [p addLineToPoint:CGPointMake(x + w * 0.9, y + h * 0.6)];
+            [p addQuadCurveToPoint:CGPointMake(x + w * 0.76, y + h * 0.74) controlPoint:CGPointMake(x + w * 0.9, y + h * 0.74)];
+            [p addLineToPoint:CGPointMake(x + w * 0.18, y + h * 0.74)];
+            [p moveToPoint:CGPointMake(x + w * 0.32, y + h * 0.58)];
+            [p addLineToPoint:CGPointMake(x + w * 0.14, y + h * 0.74)];
+            [p addLineToPoint:CGPointMake(x + w * 0.32, y + h * 0.9)];
+            [p stroke];
+            if (self.type == IconRepeatOne) {
+                NSDictionary *at = @{NSFontAttributeName: [UIFont boldSystemFontOfSize:h * 0.36], NSForegroundColorAttributeName: self.color};
+                CGSize sz = [@"1" sizeWithAttributes:at];
+                [@"1" drawAtPoint:CGPointMake(x + (w - sz.width) / 2, y + h * 0.5 - sz.height / 2) withAttributes:at];
+            }
             break;
         }
     }
@@ -693,8 +894,10 @@ static UIButton *IconBtn(UIView *parent, IconType t, id target, SEL sel) {
 }
 static void PlaceBtn(UIButton *b, CGRect f, CGFloat inset) {
     b.frame = f;
-    [b viewWithTag:ICON_TAG].frame = CGRectInset(b.bounds, inset, inset);
+    CGFloat side = MAX(4, MIN(f.size.width, f.size.height) - 2 * inset);
+    [b viewWithTag:ICON_TAG].frame = CGRectMake((f.size.width - side) / 2, (f.size.height - side) / 2, side, side);
 }
+static void TintBtn(UIButton *b, UIColor *c) { ((IconView *)[b viewWithTag:ICON_TAG]).color = c; }
 static void SetIcon(UIButton *b, IconType t) { ((IconView *)[b viewWithTag:ICON_TAG]).type = t; }
 
 #pragma mark - forward
@@ -816,10 +1019,10 @@ static __weak RootVC *gRoot;
     CGFloat W = self.bounds.size.width, H = self.bounds.size.height;
     blur.frame = self.bounds;
     thumb.frame = CGRectMake(8, 8, H - 16, H - 16);
-    titleL.frame = CGRectMake(H, 10, W - H - 108, 20);
-    artistL.frame = CGRectMake(H, 30, W - H - 108, 16);
-    PlaceBtn(playB, CGRectMake(W - 104, 0, 50, H), 14);
-    PlaceBtn(nextB, CGRectMake(W - 54, 0, 50, H), 14);
+    titleL.frame = CGRectMake(H, 10, W - H - 118, 20);
+    artistL.frame = CGRectMake(H, 30, W - H - 118, 16);
+    PlaceBtn(playB, CGRectMake(W - 114, 0, 54, H), 13);
+    PlaceBtn(nextB, CGRectMake(W - 60, 0, 54, H), 13);
 }
 @end
 
@@ -1011,6 +1214,15 @@ static const CGFloat kRankH = 228;
 
 #pragma mark - Home
 
+@interface PassView : UIView
+@end
+@implementation PassView
+- (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)e {
+    UIView *v = [super hitTest:p withEvent:e];
+    return v == self ? nil : v;
+}
+@end
+
 @interface HomeVC : UIViewController <UIScrollViewDelegate>
 @end
 
@@ -1091,10 +1303,13 @@ static const CGFloat kRankH = 228;
     pager.pagingEnabled = YES;
     pager.showsHorizontalScrollIndicator = NO;
     pager.bounces = NO;
+    pager.directionalLockEnabled = YES;
     pager.delegate = self;
     [heroBox addSubview:pager];
-    contPage = [UIView new]; gachaPage = [UIView new];
-    [pager addSubview:contPage]; [pager addSubview:gachaPage];
+    contPage = [PassView new]; gachaPage = [PassView new];
+    [heroBox addSubview:contPage]; [heroBox addSubview:gachaPage];
+    // swipe anywhere on the hero; the pages animate from the scroll progress
+    [heroBox addGestureRecognizer:pager.panGestureRecognizer];
 
     // page 1: continue
     artV = [UIImageView new];
@@ -1143,6 +1358,7 @@ static const CGFloat kRankH = 228;
     [heroBox addSubview:pc];
 
     logo = [IconView icon:IconLogo];
+    logo.color = ACCENT;
     [self.view addSubview:logo];
 
     recentShelf = [[ShelfView alloc] initWithTitle:@"Recently Played"];
@@ -1188,6 +1404,7 @@ static const CGFloat kRankH = 228;
     Track *t = [e current];
     BOOL has = e.tracks.count > 0;
     pager.hidden = !has; pc.hidden = !has;
+    contPage.hidden = !has; gachaPage.hidden = !has;
     emptyL.hidden = has;
     contL.text = e.isPlaying ? @"Now playing" : @"Continue";
     titleL.text = t ? (t.artist.length ? [NSString stringWithFormat:@"%@ - %@", t.title, t.artist] : t.title) : @"";
@@ -1258,11 +1475,47 @@ static const CGFloat kRankH = 228;
     [self presentViewController:a animated:YES completion:nil];
 }
 
-- (void)scrollViewDidScroll:(UIScrollView *)s {
-    if (s == pager) {
-        pc.currentPage = (NSInteger)round(s.contentOffset.x / MAX(1, s.bounds.size.width));
-        return;
+- (NSArray<UIView *> *)animViews {
+    return @[artV, contL, titleL, playBtn, tiles[0], tiles[1], tiles[2], gIcon, gSmall, gTitle, rollBtn];
+}
+
+// p = 0: "Continue" page, p = 1: "Random plays" page. Everything moves with the finger.
+- (void)applyProgress {
+    CGFloat W = self.view.bounds.size.width;
+    if (W <= 0) return;
+    CGFloat p = MAX(0, MIN(1, pager.contentOffset.x / W));
+    CGFloat q = 1 - p;
+    CGFloat ca = MAX(0, 1 - p * 1.7);
+    CGFloat ga = MAX(0, MIN(1, (p - 0.12) * 1.6));
+    artV.alpha = ca; contL.alpha = ca; titleL.alpha = ca; playBtn.alpha = ca;
+    CGFloat sc = 1 - 0.16 * p;
+    artV.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(sc, sc), CGAffineTransformMakeTranslation(-p * W * 0.5, 0));
+    contL.transform = CGAffineTransformMakeTranslation(-p * 50, 0);
+    titleL.transform = CGAffineTransformMakeTranslation(-p * 85, 0);
+    playBtn.transform = CGAffineTransformMakeTranslation(-p * 120, 0);
+
+    CGFloat k[3] = {0.55, 0.8, 0.68};
+    CGFloat dy[3] = {-80, 0, 80};
+    for (int i = 0; i < 3; i++) {
+        UIImageView *t = tiles[i];
+        t.alpha = ga;
+        t.transform = CGAffineTransformMakeTranslation(q * W * k[i], q * dy[i]);
     }
+    CGFloat gs = 0.55 + 0.45 * p;
+    gIcon.alpha = ga;
+    gIcon.transform = CGAffineTransformMakeScale(gs, gs);
+    gSmall.alpha = ga; gTitle.alpha = ga; rollBtn.alpha = ga;
+    gSmall.transform = CGAffineTransformMakeTranslation(q * 55, 0);
+    gTitle.transform = CGAffineTransformMakeTranslation(q * 85, 0);
+    rollBtn.transform = CGAffineTransformMakeTranslation(q * 120, 0);
+
+    playBtn.userInteractionEnabled = (p < 0.5);
+    rollBtn.userInteractionEnabled = (p >= 0.5);
+    pc.currentPage = (p >= 0.5) ? 1 : 0;
+}
+
+- (void)scrollViewDidScroll:(UIScrollView *)s {
+    if (s == pager) { [self applyProgress]; return; }
     if (s == sv) {
         CGFloat heroH = self.view.bounds.size.height * 0.6;
         CGFloat k = MAX(0, s.contentOffset.y);
@@ -1278,6 +1531,7 @@ static const CGFloat kRankH = 228;
     CGFloat heroH = H * 0.6;
     sv.frame = self.view.bounds;
     heroBox.transform = CGAffineTransformIdentity;
+    for (UIView *v in [self animViews]) v.transform = CGAffineTransformIdentity;
     heroBox.frame = CGRectMake(0, 0, W, heroH);
     bgImg.frame = CGRectMake(0, -320, W, heroH + 320);
     bgBlur.frame = bgImg.frame;
@@ -1287,7 +1541,7 @@ static const CGFloat kRankH = 228;
     pager.frame = CGRectMake(0, 0, W, heroH);
     pager.contentSize = CGSizeMake(W * 2, heroH);
     contPage.frame = CGRectMake(0, 0, W, heroH);
-    gachaPage.frame = CGRectMake(W, 0, W, heroH);
+    gachaPage.frame = CGRectMake(0, 0, W, heroH);
     pc.frame = CGRectMake(0, heroH - 14, W, 10);
     logo.frame = CGRectMake(24, top + 8, 34, 34);
 
@@ -1322,6 +1576,7 @@ static const CGFloat kRankH = 228;
     if (m) y += kRankH + 14;
     emptyL.frame = CGRectMake(24, heroH * 0.55, W - 48, 80);
     sv.contentSize = CGSizeMake(W, MAX(y + kBottomPad, H + 1));
+    [self applyProgress];
     [self scrollViewDidScroll:sv];
 }
 @end
@@ -1644,6 +1899,7 @@ static const CGFloat kRankH = 228;
     CAGradientLayer *grad;
     ProgressBar *bar;
     UIButton *closeB, *heartB, *upB, *rwB, *playB, *fwB, *shufB, *sleepB, *repB, *downB;
+    UILabel *sleepBadge;
     UITableView *lyricsT;
     NSInteger shownLine;
 }
@@ -1656,14 +1912,11 @@ static const CGFloat kRankH = 228;
     [self.view addSubview:l];
     return l;
 }
-- (UIButton *)pillBtn:(NSString *)t action:(SEL)a {
-    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
-    [b setTitle:t forState:UIControlStateNormal];
-    b.titleLabel.font = [UIFont boldSystemFontOfSize:13];
-    b.backgroundColor = WHITEA(0.16);
-    b.layer.cornerRadius = 15;
-    [b addTarget:self action:a forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:b];
+- (UIButton *)roundIcon:(IconType)t action:(SEL)a {
+    UIButton *b = IconBtn(self.view, t, self, a);
+    b.backgroundColor = WHITEA(0.14);
+    b.layer.cornerRadius = 22;
+    TintBtn(b, WHITEA(0.6));
     return b;
 }
 
@@ -1713,9 +1966,18 @@ static const CGFloat kRankH = 228;
     rwB = IconBtn(self.view, IconRewind, self, @selector(prevTap));
     playB = IconBtn(self.view, IconPause, self, @selector(playTap));
     fwB = IconBtn(self.view, IconForward, self, @selector(nextTap));
-    shufB = [self pillBtn:@"Shuffle" action:@selector(shufTap)];
-    sleepB = [self pillBtn:@"Sleep: off" action:@selector(sleepTap)];
-    repB = [self pillBtn:@"Repeat" action:@selector(repTap)];
+    shufB = [self roundIcon:IconShuffle action:@selector(shufTap)];
+    sleepB = [self roundIcon:IconMoon action:@selector(sleepTap)];
+    repB = [self roundIcon:IconRepeat action:@selector(repTap)];
+    sleepBadge = [UILabel new];
+    sleepBadge.font = [UIFont boldSystemFontOfSize:10];
+    sleepBadge.textColor = [UIColor colorWithWhite:0.1 alpha:1];
+    sleepBadge.backgroundColor = [UIColor whiteColor];
+    sleepBadge.textAlignment = NSTextAlignmentCenter;
+    sleepBadge.layer.cornerRadius = 8;
+    sleepBadge.clipsToBounds = YES;
+    sleepBadge.hidden = YES;
+    [self.view addSubview:sleepBadge];
 
     card = [UIView new];
     card.backgroundColor = WHITEA(0.14);
@@ -1766,11 +2028,15 @@ static const CGFloat kRankH = 228;
     [CATransaction commit];
     SetIcon(heartB, [e isFav:t] ? IconHeartFill : IconHeart);
     SetIcon(playB, e.isPlaying ? IconPause : IconPlay);
-    shufB.backgroundColor = e.shuffleOn ? WHITEA(0.4) : WHITEA(0.16);
-    repB.backgroundColor = e.repeatMode ? WHITEA(0.4) : WHITEA(0.16);
-    [repB setTitle:(e.repeatMode == 2 ? @"Repeat 1" : @"Repeat") forState:UIControlStateNormal];
-    [sleepB setTitle:(e.sleepMin ? [NSString stringWithFormat:@"Sleep: %ldm", (long)e.sleepMin] : @"Sleep: off") forState:UIControlStateNormal];
-    sleepB.backgroundColor = e.sleepMin ? WHITEA(0.4) : WHITEA(0.16);
+    shufB.backgroundColor = e.shuffleOn ? WHITEA(0.38) : WHITEA(0.14);
+    TintBtn(shufB, e.shuffleOn ? [UIColor whiteColor] : WHITEA(0.6));
+    SetIcon(repB, e.repeatMode == 2 ? IconRepeatOne : IconRepeat);
+    repB.backgroundColor = e.repeatMode ? WHITEA(0.38) : WHITEA(0.14);
+    TintBtn(repB, e.repeatMode ? [UIColor whiteColor] : WHITEA(0.6));
+    sleepB.backgroundColor = e.sleepMin ? WHITEA(0.38) : WHITEA(0.14);
+    TintBtn(sleepB, e.sleepMin ? [UIColor whiteColor] : WHITEA(0.6));
+    sleepBadge.hidden = (e.sleepMin == 0);
+    sleepBadge.text = [NSString stringWithFormat:@"%ldm", (long)e.sleepMin];
     shownLine = -2;
     [lyricsT reloadData];
     [self.view setNeedsLayout];
@@ -1788,8 +2054,14 @@ static const CGFloat kRankH = 228;
     durL.text = Fmt(p.duration);
     if (e.activeLine != shownLine) {
         shownLine = e.activeLine;
-        if (!e.lines.count) { lineL.text = @"No lyrics"; nextL.text = @"Add a .lrc with the same name"; lineL.alpha = 0.6; }
-        else {
+        if (!e.lines.count) { lineL.text = @"No lyrics"; nextL.text = @"Add a .lrc, or use a song with embedded lyrics"; lineL.alpha = 0.6; }
+        else if (!e.lyricsSynced) {
+            lineL.alpha = 1;
+            NSString *first = @"";
+            for (Line *l in e.lines) if (l.text.length) { first = l.text; break; }
+            lineL.text = first;
+            nextL.text = @"Tap to read the lyrics";
+        } else {
             lineL.alpha = 1;
             lineL.text = shownLine >= 0 ? e.lines[shownLine].text : @"\u266A";
             nextL.text = (shownLine + 1 < (NSInteger)e.lines.count) ? e.lines[shownLine + 1].text : @"";
@@ -1828,18 +2100,19 @@ static const CGFloat kRankH = 228;
     curL.frame = CGRectMake(24, by + 26, 80, 18);
     durL.frame = CGRectMake(W - 24 - 80, by + 26, 80, 18);
     CGFloat cy = by + 84;
-    PlaceBtn(rwB, CGRectMake(W * 0.22 - 40, cy - 30, 80, 60), 14);
-    PlaceBtn(playB, CGRectMake(W * 0.5 - 40, cy - 30, 80, 60), 12);
-    PlaceBtn(fwB, CGRectMake(W * 0.78 - 40, cy - 30, 80, 60), 14);
-    CGFloat ry = cy + 42;
-    shufB.frame = CGRectMake(W / 2 - 138, ry, 84, 30);
-    sleepB.frame = CGRectMake(W / 2 - 42, ry, 84, 30);
-    repB.frame = CGRectMake(W / 2 + 54, ry, 84, 30);
-    CGFloat cardH = 100;
-    CGFloat cardY = MAX(ry + 40, H - bot - 14 - cardH);
-    card.frame = CGRectMake(20, cardY, W - 40, MIN(cardH, H - cardY + 40));
-    lineL.frame = CGRectMake(22, 18, card.bounds.size.width - 44, 30);
-    nextL.frame = CGRectMake(22, 54, card.bounds.size.width - 44, 22);
+    PlaceBtn(rwB, CGRectMake(W * 0.22 - 40, cy - 32, 80, 64), 10);
+    PlaceBtn(playB, CGRectMake(W * 0.5 - 40, cy - 32, 80, 64), 12);
+    PlaceBtn(fwB, CGRectMake(W * 0.78 - 40, cy - 32, 80, 64), 10);
+    CGFloat ry = cy + 40;
+    PlaceBtn(shufB, CGRectMake(W * 0.22 - 22, ry, 44, 44), 11);
+    PlaceBtn(sleepB, CGRectMake(W * 0.5 - 22, ry, 44, 44), 11);
+    PlaceBtn(repB, CGRectMake(W * 0.78 - 22, ry, 44, 44), 11);
+    sleepBadge.frame = CGRectMake(W * 0.5 + 8, ry - 6, 32, 16);
+    CGFloat cardY = MAX(ry + 52, H - bot - 14 - 104);
+    CGFloat cardH = MIN(104, MAX(80, H - bot - 14 - cardY));
+    card.frame = CGRectMake(20, cardY, W - 40, cardH);
+    lineL.frame = CGRectMake(22, 14, card.bounds.size.width - 44, 30);
+    nextL.frame = CGRectMake(22, 14 + 30 + 6, card.bounds.size.width - 44, 22);
     overlay.frame = self.view.bounds;
     lyricsT.frame = CGRectMake(0, top + 50, W, H - top - 50);
     lyricsT.contentInset = UIEdgeInsetsMake(60, 0, H / 2, 0);
@@ -1856,7 +2129,12 @@ static const CGFloat kRankH = 228;
 - (void)sleepTap { [[Engine shared] cycleSleep]; }
 - (void)scrub { AVAudioPlayer *p = [Engine shared].player; curL.text = Fmt(bar.value * p.duration); }
 - (void)seeked { AVAudioPlayer *p = [Engine shared].player; if (p) [[Engine shared] seek:bar.value * p.duration]; }
-- (void)showLyrics { overlay.hidden = NO; shownLine = -2; [lyricsT reloadData]; [self onTick]; }
+- (void)showLyrics {
+    overlay.hidden = NO; shownLine = -2;
+    [lyricsT reloadData];
+    [lyricsT setContentOffset:CGPointMake(0, -lyricsT.contentInset.top) animated:NO];
+    [self onTick];
+}
 - (void)hideLyrics { overlay.hidden = YES; }
 
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s { return MAX((NSInteger)[Engine shared].lines.count, 1); }
@@ -1870,9 +2148,14 @@ static const CGFloat kRankH = 228;
     }
     Engine *e = [Engine shared];
     if (!e.lines.count) {
-        c.textLabel.text = @"No lyrics for this song.\nAdd a .lrc file with the same name.";
+        c.textLabel.text = @"No lyrics for this song.\nAdd a .lrc file with the same name, or use a song with embedded lyrics.";
         c.textLabel.font = [UIFont systemFontOfSize:16];
         c.textLabel.textColor = WHITEA(0.65);
+    } else if (!e.lyricsSynced) {
+        NSString *tx = e.lines[ip.row].text;
+        c.textLabel.text = tx.length ? tx : @" ";
+        c.textLabel.font = [UIFont boldSystemFontOfSize:tx.length ? 24 : 12];
+        c.textLabel.textColor = WHITEA(0.92);
     } else {
         BOOL on = (ip.row == e.activeLine);
         c.textLabel.text = e.lines[ip.row].text;
@@ -1884,7 +2167,7 @@ static const CGFloat kRankH = 228;
 }
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
     Engine *e = [Engine shared];
-    if (e.lines.count) [e seek:e.lines[ip.row].t];
+    if (e.lines.count && e.lyricsSynced) [e seek:e.lines[ip.row].t];
 }
 @end
 
