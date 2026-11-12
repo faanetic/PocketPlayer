@@ -18,6 +18,7 @@ jobs:
             -framework UIKit -framework Foundation -framework AVFoundation -framework MediaPlayer -framework QuartzCore -framework CoreGraphics \
             -o "$APP/Pocket" main.m
           cp Info.plist "$APP/Info.plist"
+          cp AppIcon*@*.png "$APP/"
           xcrun ibtool --compile "$APP/LaunchScreen.storyboardc" LaunchScreen.storyboard || echo "ibtool failed, continuing"
           brew install ldid || true
           ldid -S "$APP/Pocket" || true
