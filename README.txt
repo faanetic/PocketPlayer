@@ -1,14 +1,18 @@
-POCKET PLAYER v5 - fix for crashes / phone restart with large libraries (800+ songs)
+POCKET PLAYER v6
 
-Cause: reading tags + covers of every song through AVFoundation (one AVURLAsset per file, all kept in memory
-at once, covers included) overloaded mediaserverd / RAM on the iPhone 6.
+Player
+- Lyrics now live only in the card at the bottom (scrollable). Synced lyrics highlight the current line and
+  scroll along; plain lyrics can be scrolled by hand. The separate full-screen lyrics page is gone.
+- The button next to the heart opens a menu: Shuffle, Sleep timer, Repeat (tap again or tap outside to close).
+  A small dot on the button shows when one of them is active while the menu is closed.
+- Media controls have more room.
 
-Now:
-- Title/artist/cover are read with a small built-in ID3 reader (MP3), one file at a time with its own memory pool.
-- Covers are decoded as small thumbnails (ImageIO), never as full-size bitmaps.
-- Tag results are cached on disk (Caches/pp-meta.plist): the first launch reads tags once, later launches are instant.
-- "Rescan library" (Import tab) clears the cache and reads the tags again.
-- AVFoundation is only used for non-ID3 files (m4a, wav...), one file at a time.
+Bottom bar
+- Active tab = filled icon (white) inside the highlight pill, inactive tabs = outline icons (grey).
 
-Build as before: upload all files (main.m, Info.plist, LaunchScreen.storyboard, AppIcon*@*.png, AppIcon-1024.png,
+Icon / logo
+- New app icon: white beamed music note on black (AppIcon*@*.png). AppIcon-1024.png is the master.
+- The small logo on the Home screen uses the same note.
+
+Build: upload ALL files in this folder (main.m, Info.plist, LaunchScreen.storyboard, AppIcon*.png,
 .github/workflows/build.yml) to GitHub, run Actions, install the new .ipa over the old one in Filza.

@@ -789,8 +789,36 @@ typedef NS_ENUM(NSInteger, IconType) {
 @interface IconView : UIView
 @property (nonatomic) IconType type;
 @property (nonatomic, strong) UIColor *color;
+@property (nonatomic) BOOL filled;
 + (instancetype)icon:(IconType)t;
 @end
+
+static void DrawNote(CGRect b) {
+    CGFloat bw = MIN(b.size.width, b.size.height);
+    CGFloat ox = b.origin.x + (b.size.width - bw) / 2, oy = b.origin.y + (b.size.height - bw) / 2;
+#define NPX(u) (ox + (u) * bw)
+#define NPY(v) (oy + (v) * bw)
+    UIBezierPath *beam = [UIBezierPath bezierPath];
+    [beam moveToPoint:CGPointMake(NPX(0.372), NPY(0.26))];
+    [beam addLineToPoint:CGPointMake(NPX(0.962), NPY(0.10))];
+    [beam addLineToPoint:CGPointMake(NPX(0.962), NPY(0.28))];
+    [beam addLineToPoint:CGPointMake(NPX(0.372), NPY(0.44))];
+    [beam closePath];
+    [beam fill];
+    CGFloat sw = 0.085 * bw;
+    [[UIBezierPath bezierPathWithRect:CGRectMake(NPX(0.415) - sw / 2, NPY(0.30), sw, 0.50 * bw)] fill];
+    [[UIBezierPath bezierPathWithRect:CGRectMake(NPX(0.915) - sw / 2, NPY(0.14), sw, 0.54 * bw)] fill];
+    CGFloat cxs[2] = {0.25, 0.75}, cys[2] = {0.80, 0.68};
+    for (int i = 0; i < 2; i++) {
+        UIBezierPath *hd = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(-0.19 * bw, -0.14 * bw, 0.38 * bw, 0.28 * bw)];
+        CGAffineTransform t = CGAffineTransformMakeTranslation(NPX(cxs[i]), NPY(cys[i]));
+        t = CGAffineTransformRotate(t, -20.0 * M_PI / 180.0);
+        [hd applyTransform:t];
+        [hd fill];
+    }
+#undef NPX
+#undef NPY
+}
 
 @implementation IconView
 + (instancetype)icon:(IconType)t {
@@ -804,6 +832,7 @@ typedef NS_ENUM(NSInteger, IconType) {
 }
 - (void)setType:(IconType)t { _type = t; [self setNeedsDisplay]; }
 - (void)setColor:(UIColor *)c { _color = c; [self setNeedsDisplay]; }
+- (void)setFilled:(BOOL)f { _filled = f; [self setNeedsDisplay]; }
 
 - (void)drawRect:(CGRect)rect {
     CGRect b = CGRectInset(self.bounds, self.bounds.size.width * 0.1, self.bounds.size.height * 0.1);
@@ -824,12 +853,24 @@ typedef NS_ENUM(NSInteger, IconType) {
             [p addLineToPoint:CGPointMake(x + w * 0.15, y + h * 0.45)];
             [p addLineToPoint:CGPointMake(x, y + h * 0.45)];
             [p closePath];
-            [p fill]; [p stroke];
+            if (self.filled) [p fill];
+            [p stroke];
+            if (!self.filled) {
+                // door of the outlined house
+                UIBezierPath *door = [UIBezierPath bezierPath];
+                door.lineWidth = p.lineWidth; door.lineCapStyle = kCGLineCapRound; door.lineJoinStyle = kCGLineJoinRound;
+                [door moveToPoint:CGPointMake(x + w * 0.4, y + h)];
+                [door addLineToPoint:CGPointMake(x + w * 0.4, y + h * 0.7)];
+                [door addLineToPoint:CGPointMake(x + w * 0.6, y + h * 0.7)];
+                [door addLineToPoint:CGPointMake(x + w * 0.6, y + h)];
+                [door stroke];
+            }
             break;
         }
         case IconSearch: {
             UIBezierPath *c = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(x, y, w * 0.72, h * 0.72)];
             c.lineWidth = p.lineWidth;
+            if (self.filled) [c fill];
             [c stroke];
             [p moveToPoint:CGPointMake(x + w * 0.64, y + h * 0.64)];
             [p addLineToPoint:CGPointMake(x + w, y + h)];
@@ -837,14 +878,25 @@ typedef NS_ENUM(NSInteger, IconType) {
             break;
         }
         case IconLibrary: {
-            UIBezierPath *r = [UIBezierPath bezierPathWithRoundedRect:b cornerRadius:w * 0.22];
+            CGContextRef c = UIGraphicsGetCurrentContext();
+            CGRect sq = CGRectMake(x + w * 0.2, y + h * 0.04, w * 0.8, h * 0.92);
+            UIBezierPath *r = [UIBezierPath bezierPathWithRoundedRect:sq cornerRadius:w * 0.2];
             r.lineWidth = p.lineWidth;
-            [r stroke];
-            [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(x + w * 0.27, y + h * 0.55, w * 0.24, h * 0.2)] fill];
-            [p moveToPoint:CGPointMake(x + w * 0.5, y + h * 0.63)];
-            [p addLineToPoint:CGPointMake(x + w * 0.5, y + h * 0.25)];
-            [p addLineToPoint:CGPointMake(x + w * 0.7, y + h * 0.3)];
+            [p moveToPoint:CGPointMake(x + w * 0.04, y + h * 0.2)];
+            [p addLineToPoint:CGPointMake(x + w * 0.04, y + h * 0.8)];
             [p stroke];
+            if (self.filled) [r fill]; else [r stroke];
+            CGContextSaveGState(c);
+            if (self.filled) CGContextSetBlendMode(c, kCGBlendModeClear);
+            CGFloat nx = CGRectGetMidX(sq), ny = CGRectGetMidY(sq);
+            [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(nx - w * 0.17, ny + h * 0.04, w * 0.21, h * 0.17)] fill];
+            UIBezierPath *st = [UIBezierPath bezierPath];
+            st.lineWidth = p.lineWidth * 0.9; st.lineCapStyle = kCGLineCapRound; st.lineJoinStyle = kCGLineJoinRound;
+            [st moveToPoint:CGPointMake(nx + w * 0.03, ny + h * 0.12)];
+            [st addLineToPoint:CGPointMake(nx + w * 0.03, ny - h * 0.2)];
+            [st addLineToPoint:CGPointMake(nx + w * 0.19, ny - h * 0.13)];
+            [st stroke];
+            CGContextRestoreGState(c);
             break;
         }
         case IconImport: {
@@ -853,11 +905,18 @@ typedef NS_ENUM(NSInteger, IconType) {
             [p moveToPoint:CGPointMake(x + w * 0.25, y + h * 0.4)];
             [p addLineToPoint:CGPointMake(x + w / 2, y + h * 0.65)];
             [p addLineToPoint:CGPointMake(x + w * 0.75, y + h * 0.4)];
-            [p moveToPoint:CGPointMake(x, y + h * 0.62)];
-            [p addLineToPoint:CGPointMake(x, y + h)];
-            [p addLineToPoint:CGPointMake(x + w, y + h)];
-            [p addLineToPoint:CGPointMake(x + w, y + h * 0.62)];
             [p stroke];
+            if (self.filled) {
+                [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(x, y + h * 0.7, w, h * 0.3) cornerRadius:w * 0.12] fill];
+            } else {
+                UIBezierPath *tray = [UIBezierPath bezierPath];
+                tray.lineWidth = p.lineWidth; tray.lineCapStyle = kCGLineCapRound; tray.lineJoinStyle = kCGLineJoinRound;
+                [tray moveToPoint:CGPointMake(x, y + h * 0.62)];
+                [tray addLineToPoint:CGPointMake(x, y + h)];
+                [tray addLineToPoint:CGPointMake(x + w, y + h)];
+                [tray addLineToPoint:CGPointMake(x + w, y + h * 0.62)];
+                [tray stroke];
+            }
             break;
         }
         case IconRewind: {
@@ -951,12 +1010,7 @@ typedef NS_ENUM(NSInteger, IconType) {
             break;
         }
         case IconLogo: {
-            [p moveToPoint:CGPointMake(x + w * 0.2, y + h * 0.1)];
-            [p addLineToPoint:CGPointMake(x + w * 0.95, y + h * 0.5)];
-            [p addLineToPoint:CGPointMake(x + w * 0.2, y + h * 0.9)];
-            [p closePath];
-            p.lineWidth = w * 0.13;
-            [p fill]; [p stroke];
+            DrawNote(b);
             break;
         }
         case IconShuffle: {
@@ -1075,7 +1129,18 @@ static __weak RootVC *gRoot;
         [self addSubview:b];
         [btns addObject:b];
     }
+    [self refreshIcons:NO];
     return self;
+}
+// active tab: filled + white, inactive tabs: outline + grey
+- (void)refreshIcons:(BOOL)animated {
+    for (NSInteger i = 0; i < (NSInteger)icons.count; i++) {
+        IconView *ic = icons[i];
+        BOOL on = (i == _selected);
+        void (^apply)(void) = ^{ ic.filled = on; ic.color = on ? [UIColor whiteColor] : WHITEA(0.62); };
+        if (animated) [UIView transitionWithView:ic duration:0.2 options:UIViewAnimationOptionTransitionCrossDissolve animations:apply completion:nil];
+        else apply();
+    }
 }
 - (void)placePill {
     CGFloat sw = (self.bounds.size.width - 16) / 4;
@@ -1089,12 +1154,13 @@ static __weak RootVC *gRoot;
     for (int i = 0; i < 4; i++) {
         CGFloat x = 8 + i * sw;
         btns[i].frame = CGRectMake(x, 0, sw, H);
-        icons[i].frame = CGRectMake(x + (sw - 28) / 2, (H - 28) / 2, 28, 28);
+        icons[i].frame = CGRectMake(x + (sw - 30) / 2, (H - 30) / 2, 30, 30);
     }
     [self placePill];
 }
 - (void)setSelected:(NSInteger)s {
     _selected = s;
+    [self refreshIcons:YES];
     [UIView animateWithDuration:0.25 animations:^{ [self placePill]; }];
 }
 - (void)tap:(UIButton *)b {
@@ -1491,7 +1557,7 @@ static const CGFloat kRankH = 228;
     [heroBox addSubview:pc];
 
     logo = [IconView icon:IconLogo];
-    logo.color = ACCENT;
+    logo.color = [UIColor whiteColor];
     [self.view addSubview:logo];
 
     recentShelf = [[ShelfView alloc] initWithTitle:@"Recently Played"];
@@ -2022,19 +2088,41 @@ static const CGFloat kRankH = 228;
 - (void)endTrackingWithTouch:(UITouch *)t withEvent:(UIEvent *)e { [self sendActionsForControlEvents:UIControlEventTouchUpInside]; }
 @end
 
-@interface PlayerVC : UIViewController <UITableViewDataSource, UITableViewDelegate>
+@interface LyricCell : UITableViewCell
+@property (nonatomic, strong) UILabel *lbl;
+@end
+@implementation LyricCell
+- (instancetype)initWithStyle:(UITableViewCellStyle)s reuseIdentifier:(NSString *)r {
+    self = [super initWithStyle:UITableViewCellStyleDefault reuseIdentifier:r];
+    self.backgroundColor = [UIColor clearColor];
+    self.selectionStyle = UITableViewCellSelectionStyleNone;
+    _lbl = [UILabel new];
+    _lbl.numberOfLines = 0;
+    [self.contentView addSubview:_lbl];
+    return self;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    _lbl.frame = CGRectMake(22, 5, self.contentView.bounds.size.width - 44, self.contentView.bounds.size.height - 10);
+}
+@end
+
+@interface PlayerVC : UIViewController <UITableViewDataSource, UITableViewDelegate, UIGestureRecognizerDelegate>
 @end
 
 @implementation PlayerVC {
     UIImageView *coverView;
-    UILabel *placeholder, *titleL, *badgeL, *artistL, *curL, *durL, *lineL, *nextL;
-    UIView *fadeV, *grab, *card, *overlay;
+    UILabel *placeholder, *titleL, *badgeL, *artistL, *curL, *durL;
+    UILabel *shufL, *sleepL, *repL;
+    UIView *fadeV, *grab, *card, *menuV, *menuDim, *menuDot;
     CAGradientLayer *grad;
     ProgressBar *bar;
-    UIButton *closeB, *heartB, *upB, *rwB, *playB, *fwB, *shufB, *sleepB, *repB, *downB;
-    UILabel *sleepBadge;
+    UIButton *closeB, *heartB, *menuB, *rwB, *playB, *fwB, *shufB, *sleepB, *repB;
     UITableView *lyricsT;
     NSInteger shownLine;
+    NSArray *lastLines;
+    BOOL menuOpen, lyricsInit;
+    CGFloat lastLyricW;
 }
 - (UIStatusBarStyle)preferredStatusBarStyle { return UIStatusBarStyleLightContent; }
 
@@ -2045,12 +2133,18 @@ static const CGFloat kRankH = 228;
     [self.view addSubview:l];
     return l;
 }
-- (UIButton *)roundIcon:(IconType)t action:(SEL)a {
-    UIButton *b = IconBtn(self.view, t, self, a);
-    b.backgroundColor = WHITEA(0.14);
+- (UIButton *)menuItem:(IconType)t action:(SEL)a {
+    UIButton *b = IconBtn(menuV, t, self, a);
     b.layer.cornerRadius = 22;
-    TintBtn(b, WHITEA(0.6));
     return b;
+}
+- (UILabel *)menuLabel {
+    UILabel *l = [UILabel new];
+    l.font = [UIFont boldSystemFontOfSize:22];
+    l.textColor = [UIColor whiteColor];
+    l.textAlignment = NSTextAlignmentRight;
+    [menuV addSubview:l];
+    return l;
 }
 
 - (void)viewDidLoad {
@@ -2066,6 +2160,7 @@ static const CGFloat kRankH = 228;
     [coverView addSubview:placeholder];
     UISwipeGestureRecognizer *sw = [[UISwipeGestureRecognizer alloc] initWithTarget:self action:@selector(close)];
     sw.direction = UISwipeGestureRecognizerDirectionDown;
+    sw.delegate = self;
     [self.view addGestureRecognizer:sw];
 
     fadeV = [UIView new]; fadeV.userInteractionEnabled = NO;
@@ -2085,8 +2180,8 @@ static const CGFloat kRankH = 228;
     badgeL.layer.borderColor = WHITEA(0.7).CGColor; badgeL.layer.borderWidth = 1.5; badgeL.layer.cornerRadius = 6;
     artistL = [self lbl:19 bold:YES color:WHITEA(0.6)];
     heartB = IconBtn(self.view, IconHeart, self, @selector(favTap));
-    upB = IconBtn(self.view, IconChevUp, self, @selector(showLyrics));
-    for (UIButton *b in @[heartB, upB]) { b.backgroundColor = WHITEA(0.18); b.layer.cornerRadius = 22; }
+    menuB = IconBtn(self.view, IconChevUp, self, @selector(toggleMenu));
+    for (UIButton *b in @[heartB, menuB]) { b.backgroundColor = WHITEA(0.18); b.layer.cornerRadius = 22; }
 
     bar = [ProgressBar new];
     [bar addTarget:self action:@selector(scrub) forControlEvents:UIControlEventValueChanged];
@@ -2099,46 +2194,54 @@ static const CGFloat kRankH = 228;
     rwB = IconBtn(self.view, IconRewind, self, @selector(prevTap));
     playB = IconBtn(self.view, IconPause, self, @selector(playTap));
     fwB = IconBtn(self.view, IconForward, self, @selector(nextTap));
-    shufB = [self roundIcon:IconShuffle action:@selector(shufTap)];
-    sleepB = [self roundIcon:IconMoon action:@selector(sleepTap)];
-    repB = [self roundIcon:IconRepeat action:@selector(repTap)];
-    sleepBadge = [UILabel new];
-    sleepBadge.font = [UIFont boldSystemFontOfSize:10];
-    sleepBadge.textColor = [UIColor colorWithWhite:0.1 alpha:1];
-    sleepBadge.backgroundColor = [UIColor whiteColor];
-    sleepBadge.textAlignment = NSTextAlignmentCenter;
-    sleepBadge.layer.cornerRadius = 8;
-    sleepBadge.clipsToBounds = YES;
-    sleepBadge.hidden = YES;
-    [self.view addSubview:sleepBadge];
 
+    // lyrics live only in this bottom card
     card = [UIView new];
     card.backgroundColor = WHITEA(0.14);
     card.layer.cornerRadius = 30;
-    [card addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(showLyrics)]];
+    card.clipsToBounds = YES;
     [self.view addSubview:card];
-    lineL = [UILabel new]; lineL.font = [UIFont boldSystemFontOfSize:22]; lineL.textColor = [UIColor whiteColor]; lineL.numberOfLines = 2;
-    nextL = [UILabel new]; nextL.font = [UIFont boldSystemFontOfSize:17]; nextL.textColor = WHITEA(0.5); nextL.numberOfLines = 1;
-    [card addSubview:lineL]; [card addSubview:nextL];
-
-    overlay = [UIView new];
-    overlay.hidden = YES;
-    [self.view addSubview:overlay];
     lyricsT = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
     lyricsT.backgroundColor = [UIColor clearColor];
     lyricsT.separatorStyle = UITableViewCellSeparatorStyleNone;
     lyricsT.dataSource = self; lyricsT.delegate = self;
-    lyricsT.rowHeight = UITableViewAutomaticDimension;
-    lyricsT.estimatedRowHeight = 50;
     lyricsT.showsVerticalScrollIndicator = NO;
-    [overlay addSubview:lyricsT];
-    downB = IconBtn(overlay, IconChevDown, self, @selector(hideLyrics));
-    downB.backgroundColor = WHITEA(0.18); downB.layer.cornerRadius = 22;
+    lyricsT.estimatedRowHeight = 0;
+    [card addSubview:lyricsT];
+
+    // menu (shuffle / sleep timer / repeat), opened by the button next to the heart
+    menuV = [UIView new];
+    menuV.hidden = YES;
+    [self.view addSubview:menuV];
+    menuDim = [UIView new];
+    menuDim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.62];
+    [menuDim addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleMenu)]];
+    [menuV addSubview:menuDim];
+    shufB = [self menuItem:IconShuffle action:@selector(shufTap)];
+    sleepB = [self menuItem:IconMoon action:@selector(sleepTap)];
+    repB = [self menuItem:IconRepeat action:@selector(repTap)];
+    shufL = [self menuLabel]; sleepL = [self menuLabel]; repL = [self menuLabel];
+    [self.view bringSubviewToFront:menuB];
+    menuDot = [UIView new];
+    menuDot.backgroundColor = [UIColor whiteColor];
+    menuDot.layer.cornerRadius = 4.5;
+    menuDot.userInteractionEnabled = NO;
+    menuDot.hidden = YES;
+    [self.view addSubview:menuDot];
 
     for (NSString *n in @[kTrack, kPlay])
         [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(refresh) name:n object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(onTick) name:kTick object:nil];
     [self refresh];
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)t {
+    return !menuOpen && ![t.view isDescendantOfView:card];
+}
+
+- (void)styleItem:(UIButton *)b on:(BOOL)on {
+    b.backgroundColor = on ? WHITEA(0.92) : WHITEA(0.22);
+    TintBtn(b, on ? [UIColor colorWithWhite:0.1 alpha:1] : [UIColor whiteColor]);
 }
 
 - (void)refresh {
@@ -2154,24 +2257,31 @@ static const CGFloat kRankH = 228;
     placeholder.hidden = (img != nil);
     UIColor *bg = AvgColor(img);
     self.view.backgroundColor = bg;
-    overlay.backgroundColor = [bg colorWithAlphaComponent:0.97];
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     grad.colors = @[(id)[bg colorWithAlphaComponent:0].CGColor, (id)bg.CGColor];
     [CATransaction commit];
     SetIcon(heartB, [e isFav:t] ? IconHeartFill : IconHeart);
     SetIcon(playB, e.isPlaying ? IconPause : IconPlay);
-    shufB.backgroundColor = e.shuffleOn ? WHITEA(0.38) : WHITEA(0.14);
-    TintBtn(shufB, e.shuffleOn ? [UIColor whiteColor] : WHITEA(0.6));
+
+    // menu state
+    [self styleItem:shufB on:e.shuffleOn];
+    [self styleItem:sleepB on:e.sleepMin > 0];
+    [self styleItem:repB on:e.repeatMode > 0];
     SetIcon(repB, e.repeatMode == 2 ? IconRepeatOne : IconRepeat);
-    repB.backgroundColor = e.repeatMode ? WHITEA(0.38) : WHITEA(0.14);
-    TintBtn(repB, e.repeatMode ? [UIColor whiteColor] : WHITEA(0.6));
-    sleepB.backgroundColor = e.sleepMin ? WHITEA(0.38) : WHITEA(0.14);
-    TintBtn(sleepB, e.sleepMin ? [UIColor whiteColor] : WHITEA(0.6));
-    sleepBadge.hidden = (e.sleepMin == 0);
-    sleepBadge.text = [NSString stringWithFormat:@"%ldm", (long)e.sleepMin];
-    shownLine = -2;
-    [lyricsT reloadData];
+    shufL.text = e.shuffleOn ? @"Shuffle: on" : @"Shuffle";
+    sleepL.text = e.sleepMin ? [NSString stringWithFormat:@"Sleep timer: %ld min", (long)e.sleepMin] : @"Sleep timer";
+    repL.text = e.repeatMode == 0 ? @"Repeat" : (e.repeatMode == 1 ? @"Repeat: all" : @"Repeat: one");
+    menuDot.hidden = menuOpen || !(e.shuffleOn || e.sleepMin > 0 || e.repeatMode > 0);
+
+    // lyrics: reload only when the song's lyrics actually changed
+    if (!lyricsInit || e.lines != lastLines) {
+        lyricsInit = YES;
+        lastLines = e.lines;
+        shownLine = -2;
+        [lyricsT reloadData];
+        [lyricsT setContentOffset:CGPointMake(0, -lyricsT.contentInset.top) animated:NO];
+    }
     [self.view setNeedsLayout];
     [self onTick];
 }
@@ -2185,23 +2295,15 @@ static const CGFloat kRankH = 228;
         curL.text = Fmt(p.currentTime);
     }
     durL.text = Fmt(p.duration);
-    if (e.activeLine != shownLine) {
+    if (e.lyricsSynced && e.activeLine != shownLine) {
+        NSInteger old = shownLine, n = (NSInteger)e.lines.count;
         shownLine = e.activeLine;
-        if (!e.lines.count) { lineL.text = @"No lyrics"; nextL.text = @"Add a .lrc, or use a song with embedded lyrics"; lineL.alpha = 0.6; }
-        else if (!e.lyricsSynced) {
-            lineL.alpha = 1;
-            NSString *first = @"";
-            for (Line *l in e.lines) if (l.text.length) { first = l.text; break; }
-            lineL.text = first;
-            nextL.text = @"Tap to read the lyrics";
-        } else {
-            lineL.alpha = 1;
-            lineL.text = shownLine >= 0 ? e.lines[shownLine].text : @"\u266A";
-            nextL.text = (shownLine + 1 < (NSInteger)e.lines.count) ? e.lines[shownLine + 1].text : @"";
-        }
-        if (!overlay.hidden) {
-            [lyricsT reloadData];
-            if (shownLine >= 0) [lyricsT scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:shownLine inSection:0] atScrollPosition:UITableViewScrollPositionMiddle animated:YES];
+        NSMutableArray *rows = [NSMutableArray new];
+        if (old >= 0 && old < n) [rows addObject:[NSIndexPath indexPathForRow:old inSection:0]];
+        if (shownLine >= 0 && shownLine < n) [rows addObject:[NSIndexPath indexPathForRow:shownLine inSection:0]];
+        if (rows.count) [lyricsT reloadRowsAtIndexPaths:rows withRowAnimation:UITableViewRowAnimationNone];
+        if (shownLine >= 0 && shownLine < n && !lyricsT.dragging && !lyricsT.decelerating) {
+            [lyricsT scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:shownLine inSection:0] atScrollPosition:UITableViewScrollPositionTop animated:YES];
         }
     }
 }
@@ -2210,7 +2312,7 @@ static const CGFloat kRankH = 228;
     [super viewDidLayoutSubviews];
     CGFloat W = self.view.bounds.size.width, H = self.view.bounds.size.height;
     CGFloat top = MAX(self.view.safeAreaInsets.top, 20), bot = self.view.safeAreaInsets.bottom;
-    CGFloat coverH = H * 0.52;
+    CGFloat coverH = H * 0.50;
     coverView.frame = CGRectMake(0, 0, W, coverH);
     placeholder.frame = coverView.bounds;
     fadeV.frame = CGRectMake(0, coverH * 0.5, W, coverH * 0.5 + 1);
@@ -2218,8 +2320,9 @@ static const CGFloat kRankH = 228;
     grab.frame = CGRectMake(W / 2 - 30, top + 4, 60, 5);
     closeB.frame = CGRectMake(W / 2 - 70, top - 8, 140, 34);
     CGFloat ty = coverH - 34;
-    PlaceBtn(upB, CGRectMake(W - 24 - 44, ty - 2, 44, 44), 11);
+    PlaceBtn(menuB, CGRectMake(W - 24 - 44, ty - 2, 44, 44), 11);
     PlaceBtn(heartB, CGRectMake(W - 24 - 44 - 10 - 44, ty - 2, 44, 44), 11);
+    menuDot.frame = CGRectMake(CGRectGetMaxX(menuB.frame) - 11, CGRectGetMinY(menuB.frame) + 3, 9, 9);
     CGFloat maxTitle = CGRectGetMinX(heartB.frame) - 24 - 8;
     badgeL.font = [UIFont boldSystemFontOfSize:11];
     CGFloat bw = badgeL.hidden ? 0 : [badgeL.text sizeWithAttributes:@{NSFontAttributeName: badgeL.font}].width + 14;
@@ -2232,27 +2335,76 @@ static const CGFloat kRankH = 228;
     bar.frame = CGRectMake(24, by, W - 48, 24);
     curL.frame = CGRectMake(24, by + 26, 80, 18);
     durL.frame = CGRectMake(W - 24 - 80, by + 26, 80, 18);
-    CGFloat cy = by + 84;
+    // roomy media controls (nothing else competes with them now)
+    CGFloat cy = by + 100;
     PlaceBtn(rwB, CGRectMake(W * 0.22 - 40, cy - 32, 80, 64), 10);
     PlaceBtn(playB, CGRectMake(W * 0.5 - 40, cy - 32, 80, 64), 12);
     PlaceBtn(fwB, CGRectMake(W * 0.78 - 40, cy - 32, 80, 64), 10);
-    CGFloat ry = cy + 40;
-    PlaceBtn(shufB, CGRectMake(W * 0.22 - 22, ry, 44, 44), 11);
-    PlaceBtn(sleepB, CGRectMake(W * 0.5 - 22, ry, 44, 44), 11);
-    PlaceBtn(repB, CGRectMake(W * 0.78 - 22, ry, 44, 44), 11);
-    sleepBadge.frame = CGRectMake(W * 0.5 + 8, ry - 6, 32, 16);
-    CGFloat cardY = MAX(ry + 52, H - bot - 14 - 104);
-    CGFloat cardH = MIN(104, MAX(80, H - bot - 14 - cardY));
+    // lyrics card takes the remaining space
+    CGFloat cardY = cy + 52;
+    CGFloat cardH = MAX(96, H - bot - 14 - cardY);
     card.frame = CGRectMake(20, cardY, W - 40, cardH);
-    lineL.frame = CGRectMake(22, 14, card.bounds.size.width - 44, 30);
-    nextL.frame = CGRectMake(22, 14 + 30 + 6, card.bounds.size.width - 44, 22);
-    overlay.frame = self.view.bounds;
-    lyricsT.frame = CGRectMake(0, top + 50, W, H - top - 50);
-    lyricsT.contentInset = UIEdgeInsetsMake(60, 0, H / 2, 0);
-    PlaceBtn(downB, CGRectMake(W - 24 - 44, top + 4, 44, 44), 11);
+    lyricsT.frame = card.bounds;
+    if (lyricsT.contentInset.top != 14) lyricsT.contentInset = UIEdgeInsetsMake(14, 0, 14, 0);
+    if (fabs(lyricsT.bounds.size.width - lastLyricW) > 0.5) { lastLyricW = lyricsT.bounds.size.width; [lyricsT reloadData]; }
+
+    // menu items stack upwards from the toggle button
+    menuV.frame = self.view.bounds;
+    menuDim.frame = menuV.bounds;
+    NSArray<UIButton *> *btns = @[shufB, sleepB, repB];
+    NSArray<UILabel *> *labs = @[shufL, sleepL, repL];
+    CGFloat tcy = CGRectGetMidY(menuB.frame), bx = CGRectGetMinX(menuB.frame);
+    for (NSInteger i = 0; i < 3; i++) {
+        CGFloat cyi = tcy - (3 - i) * 60;
+        PlaceBtn(btns[i], CGRectMake(bx, cyi - 22, 44, 44), 11);
+        labs[i].frame = CGRectMake(bx - 14 - 240, cyi - 15, 240, 30);
+    }
 }
 
-- (void)close { [self dismissViewControllerAnimated:YES completion:nil]; }
+#pragma mark menu
+
+- (void)toggleMenu {
+    Engine *e = [Engine shared];
+    menuOpen = !menuOpen;
+    SetIcon(menuB, menuOpen ? IconChevDown : IconChevUp);
+    menuB.backgroundColor = menuOpen ? WHITEA(0.45) : WHITEA(0.18);
+    menuDot.hidden = menuOpen || !(e.shuffleOn || e.sleepMin > 0 || e.repeatMode > 0);
+    NSArray<UIButton *> *btns = @[shufB, sleepB, repB];
+    NSArray<UILabel *> *labs = @[shufL, sleepL, repL];
+    if (menuOpen) {
+        menuV.hidden = NO;
+        menuDim.alpha = 0;
+        for (NSInteger i = 0; i < 3; i++) {
+            btns[i].alpha = 0; labs[i].alpha = 0;
+            btns[i].transform = CGAffineTransformMakeTranslation(0, 28);
+            labs[i].transform = CGAffineTransformMakeTranslation(0, 28);
+        }
+        [UIView animateWithDuration:0.25 animations:^{ self->menuDim.alpha = 1; }];
+        for (NSInteger i = 0; i < 3; i++) {
+            UIButton *b = btns[i]; UILabel *l = labs[i];
+            [UIView animateWithDuration:0.5 delay:(2 - i) * 0.045 usingSpringWithDamping:0.78 initialSpringVelocity:0.5 options:0 animations:^{
+                b.alpha = 1; l.alpha = 1;
+                b.transform = CGAffineTransformIdentity; l.transform = CGAffineTransformIdentity;
+            } completion:nil];
+        }
+    } else {
+        [UIView animateWithDuration:0.2 animations:^{
+            self->menuDim.alpha = 0;
+            for (NSInteger i = 0; i < 3; i++) {
+                btns[i].alpha = 0; labs[i].alpha = 0;
+                btns[i].transform = CGAffineTransformMakeTranslation(0, 16);
+                labs[i].transform = CGAffineTransformMakeTranslation(0, 16);
+            }
+        } completion:^(BOOL f) {
+            if (!self->menuOpen) self->menuV.hidden = YES;
+        }];
+    }
+}
+
+- (void)close {
+    if (menuOpen) { [self toggleMenu]; return; }
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
 - (void)playTap { [[Engine shared] togglePlay]; }
 - (void)nextTap { [[Engine shared] next]; }
 - (void)prevTap { [[Engine shared] prev]; }
@@ -2262,42 +2414,40 @@ static const CGFloat kRankH = 228;
 - (void)sleepTap { [[Engine shared] cycleSleep]; }
 - (void)scrub { AVAudioPlayer *p = [Engine shared].player; curL.text = Fmt(bar.value * p.duration); }
 - (void)seeked { AVAudioPlayer *p = [Engine shared].player; if (p) [[Engine shared] seek:bar.value * p.duration]; }
-- (void)showLyrics {
-    overlay.hidden = NO; shownLine = -2;
-    [lyricsT reloadData];
-    [lyricsT setContentOffset:CGPointMake(0, -lyricsT.contentInset.top) animated:NO];
-    [self onTick];
+
+#pragma mark lyrics table
+
+- (UIFont *)lyricFont { return [UIFont boldSystemFontOfSize:[Engine shared].lyricsSynced ? 21 : 18]; }
+
+- (NSString *)lyricTextAt:(NSInteger)row {
+    Engine *e = [Engine shared];
+    if (!e.lines.count) return @"No lyrics for this song.\nAdd a .lrc file, or use a song with embedded lyrics.";
+    return e.lines[row].text;
 }
-- (void)hideLyrics { overlay.hidden = YES; }
 
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s { return MAX((NSInteger)[Engine shared].lines.count, 1); }
+
+- (CGFloat)tableView:(UITableView *)tv heightForRowAtIndexPath:(NSIndexPath *)ip {
+    NSString *tx = [self lyricTextAt:ip.row];
+    if (!tx.length) return 12;
+    UIFont *f = [Engine shared].lines.count ? [self lyricFont] : [UIFont systemFontOfSize:15];
+    CGFloat w = MAX(tv.bounds.size.width - 44, 60);
+    CGRect r = [tx boundingRectWithSize:CGSizeMake(w, CGFLOAT_MAX) options:NSStringDrawingUsesLineFragmentOrigin attributes:@{NSFontAttributeName: f} context:nil];
+    return ceil(r.size.height) + 12;
+}
+
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
-    UITableViewCell *c = [tv dequeueReusableCellWithIdentifier:@"l"];
-    if (!c) {
-        c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"l"];
-        c.backgroundColor = [UIColor clearColor];
-        c.selectionStyle = UITableViewCellSelectionStyleNone;
-        c.textLabel.numberOfLines = 0;
-    }
+    LyricCell *c = [tv dequeueReusableCellWithIdentifier:@"l"];
+    if (!c) c = [[LyricCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"l"];
     Engine *e = [Engine shared];
-    if (!e.lines.count) {
-        c.textLabel.text = @"No lyrics for this song.\nAdd a .lrc file with the same name, or use a song with embedded lyrics.";
-        c.textLabel.font = [UIFont systemFontOfSize:16];
-        c.textLabel.textColor = WHITEA(0.65);
-    } else if (!e.lyricsSynced) {
-        NSString *tx = e.lines[ip.row].text;
-        c.textLabel.text = tx.length ? tx : @" ";
-        c.textLabel.font = [UIFont boldSystemFontOfSize:tx.length ? 24 : 12];
-        c.textLabel.textColor = WHITEA(0.92);
-    } else {
-        BOOL on = (ip.row == e.activeLine);
-        c.textLabel.text = e.lines[ip.row].text;
-        c.textLabel.font = [UIFont boldSystemFontOfSize:on ? 30 : 26];
-        c.textLabel.textColor = on ? [UIColor whiteColor] : WHITEA(0.4);
-    }
-    c.textLabel.textAlignment = NSTextAlignmentLeft;
+    NSString *tx = [self lyricTextAt:ip.row];
+    c.lbl.text = tx.length ? tx : @" ";
+    if (!e.lines.count) { c.lbl.font = [UIFont systemFontOfSize:15]; c.lbl.textColor = WHITEA(0.6); }
+    else if (!e.lyricsSynced) { c.lbl.font = [self lyricFont]; c.lbl.textColor = WHITEA(0.92); }
+    else { c.lbl.font = [self lyricFont]; c.lbl.textColor = (ip.row == e.activeLine) ? [UIColor whiteColor] : WHITEA(0.38); }
     return c;
 }
+
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
     Engine *e = [Engine shared];
     if (e.lines.count && e.lyricsSynced) [e seek:e.lines[ip.row].t];
