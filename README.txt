@@ -1,13 +1,14 @@
-POCKET PLAYER v4
+POCKET PLAYER v5 - fix for crashes / phone restart with large libraries (800+ songs)
 
-Changes vs v3:
-- Play / next / previous icons are drawn square (no more squashed look), in the mini player and the full player.
-- Lyrics are read from inside the MP3 (ID3 USLT, SYLT, TXXX) - no .lrc needed.
-  Synced lyrics (LRC text or SYLT) highlight in time; plain lyrics are shown as a scrolling text.
-  A .lrc file next to the song still takes priority.
-- Shuffle / Sleep timer / Repeat are icons (sleep shows minutes in a small badge, repeat-one shows a 1).
-- Hero swipe (Continue <-> Random plays) now animates with your finger: fade, parallax, tiles fly in.
-- New app icon (AppIcon*.png files, listed in Info.plist). AppIcon-1024.png is the master file.
+Cause: reading tags + covers of every song through AVFoundation (one AVURLAsset per file, all kept in memory
+at once, covers included) overloaded mediaserverd / RAM on the iPhone 6.
 
-Build: upload ALL files in this folder (main.m, Info.plist, LaunchScreen.storyboard, AppIcon*.png,
-.github/workflows/build.yml) to your GitHub repo, run Actions, download PocketPlayer-ipa.
+Now:
+- Title/artist/cover are read with a small built-in ID3 reader (MP3), one file at a time with its own memory pool.
+- Covers are decoded as small thumbnails (ImageIO), never as full-size bitmaps.
+- Tag results are cached on disk (Caches/pp-meta.plist): the first launch reads tags once, later launches are instant.
+- "Rescan library" (Import tab) clears the cache and reads the tags again.
+- AVFoundation is only used for non-ID3 files (m4a, wav...), one file at a time.
+
+Build as before: upload all files (main.m, Info.plist, LaunchScreen.storyboard, AppIcon*@*.png, AppIcon-1024.png,
+.github/workflows/build.yml) to GitHub, run Actions, install the new .ipa over the old one in Filza.

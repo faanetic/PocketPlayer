@@ -2,6 +2,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <MediaPlayer/MediaPlayer.h>
 #import <QuartzCore/QuartzCore.h>
+#import <ImageIO/ImageIO.h>
 
 #define ACCENT [UIColor colorWithRed:1.0 green:0.42 blue:0.61 alpha:1.0]
 #define WHITEA(a) [UIColor colorWithWhite:1.0 alpha:(a)]
@@ -174,6 +175,99 @@ static NSDictionary *ReadEmbeddedLyrics(NSString *path) {
     return out;
 }
 
+#pragma mark - lightweight tag + artwork reading (no AVFoundation for MP3)
+
+// Walks ID3v2.3/2.4 frames of a (memory-mapped) file. Returns NO if the file has no usable tag.
+static BOOL ID3Frames(NSData *data, BOOL (^cb)(const char *fid, const uint8_t *body, NSUInteger blen)) {
+    const uint8_t *b = data.bytes;
+    NSUInteger n = data.length;
+    if (n < 10 || b[0] != 'I' || b[1] != 'D' || b[2] != '3') return NO;
+    uint8_t ver = b[3];
+    if (ver != 3 && ver != 4) return NO;
+    if (b[5] & 0x80) return NO; // unsynchronised tag: leave to AVFoundation
+    NSUInteger tagEnd = MIN(n, ID3Synch(b + 6) + 10);
+    NSUInteger pos = 10;
+    if (b[5] & 0x40) pos += (ver == 4) ? ID3Synch(b + pos) : ID3Be32(b + pos) + 4;
+    while (pos + 10 <= tagEnd) {
+        char fid[5] = {(char)b[pos], (char)b[pos + 1], (char)b[pos + 2], (char)b[pos + 3], 0};
+        if (fid[0] == 0) break;
+        NSUInteger fs = (ver == 4) ? ID3Synch(b + pos + 4) : ID3Be32(b + pos + 4);
+        uint16_t fl = (uint16_t)((b[pos + 8] << 8) | b[pos + 9]);
+        NSUInteger d = pos + 10;
+        if (fs == 0 || d + fs > tagEnd) break;
+        const uint8_t *body = b + d;
+        NSUInteger blen = fs;
+        BOOL bad = NO;
+        if (ver == 4) {
+            if (fl & 0x0001) { if (blen < 4) bad = YES; else { body += 4; blen -= 4; } }
+            if (fl & 0x000E) bad = YES;
+        } else if (fl & 0x00C0) bad = YES;
+        if (!bad && blen > 1 && cb(fid, body, blen)) break;
+        pos = d + fs;
+    }
+    return YES;
+}
+
+static NSString *ID3Clean(NSString *s) {
+    NSMutableCharacterSet *cs = [NSMutableCharacterSet whitespaceAndNewlineCharacterSet];
+    [cs addCharactersInRange:NSMakeRange(0, 1)];
+    s = [s stringByTrimmingCharactersInSet:cs];
+    return [s stringByReplacingOccurrencesOfString:[NSString stringWithFormat:@"%C", (unichar)0] withString:@", "];
+}
+
+// Title + artist straight from the tag. Returns NO when the file is not an ID3v2.3/2.4 file.
+static BOOL ReadID3Basic(NSString *path, NSString **title, NSString **artist) {
+    NSData *data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+    __block NSString *t = nil, *a = nil;
+    BOOL ok = ID3Frames(data, ^BOOL(const char *fid, const uint8_t *body, NSUInteger blen) {
+        if (!strcmp(fid, "TIT2") && !t) t = ID3Clean(ID3Text(body + 1, blen - 1, body[0]));
+        else if (!strcmp(fid, "TPE1") && !a) a = ID3Clean(ID3Text(body + 1, blen - 1, body[0]));
+        return t != nil && a != nil;
+    });
+    if (title) *title = t;
+    if (artist) *artist = a;
+    return ok;
+}
+
+// Decodes a small thumbnail without ever creating the full-size bitmap.
+static UIImage *ThumbFromBytes(const void *bytes, NSUInteger len, CGFloat maxDim) {
+    NSData *nd = [NSData dataWithBytesNoCopy:(void *)bytes length:len freeWhenDone:NO];
+    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)nd, NULL);
+    if (!src) return nil;
+    NSDictionary *opt = @{(id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+                          (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+                          (id)kCGImageSourceShouldCacheImmediately: @YES,
+                          (id)kCGImageSourceThumbnailMaxPixelSize: @(maxDim)};
+    CGImageRef cg = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)opt);
+    CFRelease(src);
+    if (!cg) return nil;
+    UIImage *img = [UIImage imageWithCGImage:cg];
+    CGImageRelease(cg);
+    return img;
+}
+
+// 1 = found, 0 = tag read but no artwork, -1 = not an ID3v2.3/2.4 file (use AVFoundation)
+static int ReadID3Art(NSString *path, CGFloat maxDim, UIImage **out) {
+    NSData *data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+    __block UIImage *img = nil;
+    BOOL ok = ID3Frames(data, ^BOOL(const char *fid, const uint8_t *body, NSUInteger blen) {
+        if (strcmp(fid, "APIC")) return NO;
+        uint8_t enc = body[0];
+        NSUInteger p = 1;
+        while (p < blen && body[p] != 0) p++;   // mime type
+        p += 2;                                  // terminator + picture type
+        if (p >= blen) return NO;
+        if (enc == 0 || enc == 3) { while (p < blen && body[p] != 0) p++; p++; }
+        else { while (p + 1 < blen && !(body[p] == 0 && body[p + 1] == 0)) p += 2; p += 2; }
+        if (p >= blen) return NO;
+        img = ThumbFromBytes(body + p, blen - p, maxDim);
+        return img != nil;
+    });
+    if (!ok) return -1;
+    if (out) *out = img;
+    return img ? 1 : 0;
+}
+
 #pragma mark - engine
 
 @interface Engine : NSObject <AVAudioPlayerDelegate>
@@ -197,6 +291,7 @@ static NSDictionary *ReadEmbeddedLyrics(NSString *path) {
 - (void)prev;
 - (void)seek:(NSTimeInterval)t;
 - (void)deleteTrack:(Track *)t;
+- (void)clearMetaCache;
 - (void)artForPath:(NSString *)path maxDim:(CGFloat)d done:(void (^)(UIImage *))done;
 - (NSArray<Track *> *)recentTracks;
 - (NSArray<Track *> *)mostPlayed;
@@ -225,6 +320,7 @@ static NSDictionary *ReadEmbeddedLyrics(NSString *path) {
     artCache = [NSCache new]; artCache.countLimit = 150;
     noArt = [NSMutableSet new];
     meta = [NSMutableDictionary new];
+    [self loadMetaCache];
     artQ = dispatch_queue_create("pp.art", DISPATCH_QUEUE_SERIAL);
     metaQ = dispatch_queue_create("pp.meta", DISPATCH_QUEUE_SERIAL);
     [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback error:nil];
@@ -285,6 +381,28 @@ static NSDictionary *ReadEmbeddedLyrics(NSString *path) {
     [self loadMeta];
 }
 
+- (NSString *)metaCachePath {
+    return [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:@"pp-meta.plist"];
+}
+
+- (void)loadMetaCache {
+    NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:[self metaCachePath]];
+    NSString *docs = DocsDir();
+    for (NSString *rel in d) meta[[docs stringByAppendingPathComponent:rel]] = d[rel];
+}
+
+- (void)saveMetaCache {
+    NSString *prefix = [DocsDir() stringByAppendingString:@"/"];
+    NSMutableDictionary *o = [NSMutableDictionary new];
+    for (NSString *p in meta) if ([p hasPrefix:prefix]) o[[p substringFromIndex:prefix.length]] = meta[p];
+    [o writeToFile:[self metaCachePath] atomically:YES];
+}
+
+- (void)clearMetaCache {
+    [meta removeAllObjects];
+    [[NSFileManager defaultManager] removeItemAtPath:[self metaCachePath] error:nil];
+}
+
 - (void)loadMeta {
     NSMutableArray *todo = [NSMutableArray new];
     for (Track *t in _tracks) if (!meta[t.path]) [todo addObject:t.path];
@@ -293,20 +411,26 @@ static NSDictionary *ReadEmbeddedLyrics(NSString *path) {
         NSMutableDictionary *batch = [NSMutableDictionary new];
         NSInteger n = 0;
         for (NSString *p in todo) {
-            AVURLAsset *a = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:p] options:nil];
-            NSString *ti = nil, *ar = nil;
-            for (AVMetadataItem *m in a.commonMetadata) {
-                if ([m.commonKey isEqualToString:AVMetadataCommonKeyTitle]) ti = m.stringValue;
-                else if ([m.commonKey isEqualToString:AVMetadataCommonKeyArtist]) ar = m.stringValue;
+            @autoreleasepool {
+                NSString *ti = nil, *ar = nil;
+                if (!ReadID3Basic(p, &ti, &ar)) {
+                    // not an ID3v2.3/2.4 file (m4a, wav, ...): AVFoundation, one file at a time
+                    AVURLAsset *a = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:p] options:nil];
+                    for (AVMetadataItem *m in a.commonMetadata) {
+                        if ([m.commonKey isEqualToString:AVMetadataCommonKeyTitle]) ti = m.stringValue;
+                        else if ([m.commonKey isEqualToString:AVMetadataCommonKeyArtist]) ar = m.stringValue;
+                    }
+                }
+                batch[p] = @{@"title": ti ?: @"", @"artist": ar ?: @""};
             }
-            batch[p] = @{@"title": ti ?: @"", @"artist": ar ?: @""};
             n++;
-            if (n % 20 == 0 || n == (NSInteger)todo.count) {
+            if (n % 25 == 0 || n == (NSInteger)todo.count) {
                 NSDictionary *b = [batch copy];
                 [batch removeAllObjects];
                 dispatch_async(dispatch_get_main_queue(), ^{ [self mergeMeta:b]; });
             }
         }
+        dispatch_async(dispatch_get_main_queue(), ^{ [self saveMetaCache]; });
     });
 }
 
@@ -340,20 +464,29 @@ static NSDictionary *ReadEmbeddedLyrics(NSString *path) {
     if (c) { done(c); return; }
     if ([noArt containsObject:path]) { done(nil); return; }
     dispatch_async(artQ, ^{
-        AVURLAsset *a = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:path] options:nil];
-        UIImage *img = nil;
-        for (AVMetadataItem *m in a.commonMetadata) {
-            if ([m.commonKey isEqualToString:AVMetadataCommonKeyArtwork]) {
-                id v = m.value;
-                NSData *data = nil;
-                if ([v isKindOfClass:[NSData class]]) data = v;
-                else if ([v isKindOfClass:[NSDictionary class]]) data = v[@"data"];
-                else data = m.dataValue;
-                if (data) img = [UIImage imageWithData:data];
-                break;
+        UIImage *out = nil;
+        @autoreleasepool {
+            int st = ReadID3Art(path, d, &out);
+            if (st < 0) {
+                AVURLAsset *a = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:path] options:nil];
+                UIImage *img = nil;
+                for (AVMetadataItem *m in a.commonMetadata) {
+                    if ([m.commonKey isEqualToString:AVMetadataCommonKeyArtwork]) {
+                        id v = m.value;
+                        NSData *data = nil;
+                        if ([v isKindOfClass:[NSData class]]) data = v;
+                        else if ([v isKindOfClass:[NSDictionary class]]) data = v[@"data"];
+                        else data = m.dataValue;
+                        if (data) {
+                            CGFloat dd = d;
+                            img = ThumbFromBytes(data.bytes, data.length, dd);
+                        }
+                        break;
+                    }
+                }
+                out = img;
             }
         }
-        UIImage *out = img ? Downscale(img, d) : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
             if (out) [self->artCache setObject:out forKey:key]; else [self->noArt addObject:path];
             done(out);
@@ -1810,7 +1943,7 @@ static const CGFloat kRankH = 228;
         [self presentViewController:a animated:YES completion:nil];
     }
 }
-- (void)rescan { [[Engine shared] scanLibrary]; statusL.tag = 0; [self updateStatus]; }
+- (void)rescan { [[Engine shared] clearMetaCache]; [[Engine shared] scanLibrary]; statusL.tag = 0; [self updateStatus]; }
 
 - (void)documentPicker:(UIDocumentPickerViewController *)c didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     statusL.tag = 99;
