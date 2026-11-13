@@ -15,7 +15,7 @@ jobs:
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=12.0 \
             -isysroot "$SDK" -fobjc-arc -Wno-deprecated-declarations \
-            -framework UIKit -framework Foundation -framework AVFoundation -framework MediaPlayer -framework QuartzCore -framework CoreGraphics \
+            -framework UIKit -framework Foundation -framework AVFoundation -framework MediaPlayer -framework QuartzCore -framework CoreGraphics -framework ImageIO \
             -o "$APP/Pocket" main.m
           cp Info.plist "$APP/Info.plist"
           cp AppIcon*@*.png "$APP/"
