@@ -1,18 +1,22 @@
-POCKET PLAYER v6
+POCKET PLAYER v7 - iPod mode
 
-Player
-- Lyrics now live only in the card at the bottom (scrollable). Synced lyrics highlight the current line and
-  scroll along; plain lyrics can be scrolled by hand. The separate full-screen lyrics page is gone.
-- The button next to the heart opens a menu: Shuffle, Sleep timer, Repeat (tap again or tap outside to close).
-  A small dot on the button shows when one of them is active while the menu is closed.
-- Media controls have more room.
+Open: Player > button next to the heart > "iPod mode".
+Close: chevron at the top.
 
-Bottom bar
-- Active tab = filled icon (white) inside the highlight pill, inactive tabs = outline icons (grey).
+Click wheel
+- Rotate your finger around the ring: scroll lists (fast rotation = bigger steps on long lists).
+- Centre button: select / (Now Playing) toggle scrub mode. MENU: back.
+- Left / right: previous / next song (hold = seek). Bottom: play / pause.
+- Now Playing: rotate = volume, centre then rotate = scrub through the song.
 
-Icon / logo
-- New app icon: white beamed music note on black (AppIcon*@*.png). AppIcon-1024.png is the master.
-- The small logo on the Home screen uses the same note.
+Screens: Music (Recently Played, Most Played, Favorites, Artists, Albums, Songs), Shuffle Songs,
+Settings (Shuffle, Repeat, Sleep Timer, Clicker Sound, Haptics, Theme Silver/Black), Now Playing.
 
-Build: upload ALL files in this folder (main.m, Info.plist, LaunchScreen.storyboard, AppIcon*.png,
-.github/workflows/build.yml) to GitHub, run Actions, install the new .ipa over the old one in Filza.
+Feel: every wheel step plays a short click (generated in the app) and fires a haptic tick on iPhones
+that have a Taptic Engine (iPhone 7 and newer; the iPhone 6 has none, Settings shows "Not supported").
+The click uses system sounds, so the silent switch mutes it.
+
+Also in this version: album tags are read (the first launch after updating re-reads tags once).
+
+Build: upload ALL files (main.m, Info.plist, LaunchScreen.storyboard, AppIcon*.png,
+.github/workflows/build.yml) to GitHub, run Actions, install the new .ipa in Filza.

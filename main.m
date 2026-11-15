@@ -3,6 +3,7 @@
 #import <MediaPlayer/MediaPlayer.h>
 #import <QuartzCore/QuartzCore.h>
 #import <ImageIO/ImageIO.h>
+#import <AudioToolbox/AudioToolbox.h>
 
 #define ACCENT [UIColor colorWithRed:1.0 green:0.42 blue:0.61 alpha:1.0]
 #define WHITEA(a) [UIColor colorWithWhite:1.0 alpha:(a)]
@@ -58,7 +59,7 @@ static UIColor *AvgColor(UIImage *img) {
 #pragma mark - models
 
 @interface Track : NSObject
-@property (nonatomic, copy) NSString *path, *rel, *title, *artist, *ext;
+@property (nonatomic, copy) NSString *path, *rel, *title, *artist, *album, *ext;
 @end
 @implementation Track
 @end
@@ -216,16 +217,18 @@ static NSString *ID3Clean(NSString *s) {
 }
 
 // Title + artist straight from the tag. Returns NO when the file is not an ID3v2.3/2.4 file.
-static BOOL ReadID3Basic(NSString *path, NSString **title, NSString **artist) {
+static BOOL ReadID3Basic(NSString *path, NSString **title, NSString **artist, NSString **album) {
     NSData *data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
-    __block NSString *t = nil, *a = nil;
+    __block NSString *t = nil, *a = nil, *al = nil;
     BOOL ok = ID3Frames(data, ^BOOL(const char *fid, const uint8_t *body, NSUInteger blen) {
         if (!strcmp(fid, "TIT2") && !t) t = ID3Clean(ID3Text(body + 1, blen - 1, body[0]));
         else if (!strcmp(fid, "TPE1") && !a) a = ID3Clean(ID3Text(body + 1, blen - 1, body[0]));
-        return t != nil && a != nil;
+        else if (!strcmp(fid, "TALB") && !al) al = ID3Clean(ID3Text(body + 1, blen - 1, body[0]));
+        return t != nil && a != nil && al != nil;
     });
     if (title) *title = t;
     if (artist) *artist = a;
+    if (album) *album = al;
     return ok;
 }
 
@@ -295,6 +298,7 @@ static int ReadID3Art(NSString *path, CGFloat maxDim, UIImage **out) {
 - (void)artForPath:(NSString *)path maxDim:(CGFloat)d done:(void (^)(UIImage *))done;
 - (NSArray<Track *> *)recentTracks;
 - (NSArray<Track *> *)mostPlayed;
+- (NSArray<Track *> *)favoriteTracks;
 - (BOOL)isFav:(Track *)t;
 - (void)toggleFav:(Track *)t;
 - (void)cycleSleep;
@@ -355,6 +359,7 @@ static int ReadID3Art(NSString *path, CGFloat maxDim, UIImage **out) {
         NSString *mt = m[@"title"], *ma = m[@"artist"];
         t.title = mt.length ? mt : [rel.lastPathComponent stringByDeletingPathExtension];
         t.artist = ma ?: @"";
+        t.album = m[@"album"] ?: @"";
         [nt addObject:t];
     }
     _tracks = nt;
@@ -405,23 +410,24 @@ static int ReadID3Art(NSString *path, CGFloat maxDim, UIImage **out) {
 
 - (void)loadMeta {
     NSMutableArray *todo = [NSMutableArray new];
-    for (Track *t in _tracks) if (!meta[t.path]) [todo addObject:t.path];
+    for (Track *t in _tracks) { NSDictionary *m0 = meta[t.path]; if (!m0 || !m0[@"album"]) [todo addObject:t.path]; }
     if (!todo.count) return;
     dispatch_async(metaQ, ^{
         NSMutableDictionary *batch = [NSMutableDictionary new];
         NSInteger n = 0;
         for (NSString *p in todo) {
             @autoreleasepool {
-                NSString *ti = nil, *ar = nil;
-                if (!ReadID3Basic(p, &ti, &ar)) {
+                NSString *ti = nil, *ar = nil, *al = nil;
+                if (!ReadID3Basic(p, &ti, &ar, &al)) {
                     // not an ID3v2.3/2.4 file (m4a, wav, ...): AVFoundation, one file at a time
                     AVURLAsset *a = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:p] options:nil];
                     for (AVMetadataItem *m in a.commonMetadata) {
                         if ([m.commonKey isEqualToString:AVMetadataCommonKeyTitle]) ti = m.stringValue;
                         else if ([m.commonKey isEqualToString:AVMetadataCommonKeyArtist]) ar = m.stringValue;
+                        else if ([m.commonKey isEqualToString:AVMetadataCommonKeyAlbumName]) al = m.stringValue;
                     }
                 }
-                batch[p] = @{@"title": ti ?: @"", @"artist": ar ?: @""};
+                batch[p] = @{@"title": ti ?: @"", @"artist": ar ?: @"", @"album": al ?: @""};
             }
             n++;
             if (n % 25 == 0 || n == (NSInteger)todo.count) {
@@ -441,6 +447,7 @@ static int ReadID3Art(NSString *path, CGFloat maxDim, UIImage **out) {
         if (!m) continue;
         if ([m[@"title"] length]) t.title = m[@"title"];
         if ([m[@"artist"] length]) t.artist = m[@"artist"];
+        if ([m[@"album"] length]) t.album = m[@"album"];
     }
     Post(kLib);
     Post(kTrack);
@@ -529,6 +536,13 @@ static int ReadID3Art(NSString *path, CGFloat maxDim, UIImage **out) {
         return x > y ? NSOrderedAscending : (x < y ? NSOrderedDescending : NSOrderedSame);
     }];
     if (out.count > 20) [out removeObjectsInRange:NSMakeRange(20, out.count - 20)];
+    return out;
+}
+
+- (NSArray<Track *> *)favoriteTracks {
+    NSArray *f = [[NSUserDefaults standardUserDefaults] arrayForKey:@"favs"];
+    NSMutableArray *out = [NSMutableArray new];
+    for (Track *t in _tracks) if ([f containsObject:t.rel]) [out addObject:t];
     return out;
 }
 
@@ -783,7 +797,7 @@ typedef NS_ENUM(NSInteger, IconType) {
     IconHome, IconSearch, IconLibrary, IconImport, IconRewind, IconForward,
     IconPause, IconPlay, IconHeart, IconHeartFill, IconChevUp, IconChevDown,
     IconChevRight, IconDice, IconLogo, IconDots,
-    IconShuffle, IconMoon, IconRepeat, IconRepeatOne
+    IconShuffle, IconMoon, IconRepeat, IconRepeatOne, IconWheel
 };
 
 @interface IconView : UIView
@@ -1011,6 +1025,13 @@ static void DrawNote(CGRect b) {
         }
         case IconLogo: {
             DrawNote(b);
+            break;
+        }
+        case IconWheel: {
+            UIBezierPath *o = [UIBezierPath bezierPathWithOvalInRect:b];
+            o.lineWidth = p.lineWidth;
+            [o stroke];
+            [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(x + w * 0.31, y + h * 0.31, w * 0.38, h * 0.38)] fill];
             break;
         }
         case IconShuffle: {
@@ -2088,6 +2109,905 @@ static const CGFloat kRankH = 228;
 - (void)endTrackingWithTouch:(UITouch *)t withEvent:(UIEvent *)e { [self sendActionsForControlEvents:UIControlEventTouchUpInside]; }
 @end
 
+#pragma mark - iPod mode (click wheel)
+
+static NSURL *MakeClickWav(NSString *name, double ms, double freq, double amp) {
+    const int sr = 44100;
+    int n = (int)(sr * ms / 1000.0);
+    NSMutableData *d = [NSMutableData dataWithLength:44 + n * 2];
+    uint8_t *b = d.mutableBytes;
+#define PUT32(o, v) do { uint32_t x_ = (uint32_t)(v); b[o] = x_ & 255; b[(o) + 1] = (x_ >> 8) & 255; b[(o) + 2] = (x_ >> 16) & 255; b[(o) + 3] = (x_ >> 24) & 255; } while (0)
+#define PUT16(o, v) do { uint16_t x_ = (uint16_t)(v); b[o] = x_ & 255; b[(o) + 1] = (x_ >> 8) & 255; } while (0)
+    memcpy(b, "RIFF", 4); PUT32(4, 36 + n * 2);
+    memcpy(b + 8, "WAVEfmt ", 8); PUT32(16, 16); PUT16(20, 1); PUT16(22, 1);
+    PUT32(24, sr); PUT32(28, sr * 2); PUT16(32, 2); PUT16(34, 16);
+    memcpy(b + 36, "data", 4); PUT32(40, n * 2);
+#undef PUT32
+#undef PUT16
+    int16_t *s = (int16_t *)(b + 44);
+    for (int i = 0; i < n; i++) {
+        double t = (double)i / sr;
+        double env = exp(-t / (ms / 1000.0 / 5.0));
+        double noise = ((double)arc4random() / (double)UINT32_MAX) * 2.0 - 1.0;
+        double v = amp * env * (0.7 * sin(2 * M_PI * freq * t) + 0.3 * noise);
+        s[i] = (int16_t)(v * 32767.0);
+    }
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:name];
+    [d writeToFile:path atomically:YES];
+    return [NSURL fileURLWithPath:path];
+}
+
+// The "feel" of the wheel: a short click sound + haptics where the phone has a Taptic Engine.
+@interface Clicker : NSObject
++ (void)tick;
++ (void)press;
++ (BOOL)soundOn;
++ (BOOL)hapticsOn;
++ (BOOL)hapticsSupported;
+@end
+
+@implementation Clicker
+static SystemSoundID tickID, pressID;
++ (void)setup {
+    static dispatch_once_t o;
+    dispatch_once(&o, ^{
+        AudioServicesCreateSystemSoundID((__bridge CFURLRef)MakeClickWav(@"pp-tick.wav", 14, 2600, 0.55), &tickID);
+        AudioServicesCreateSystemSoundID((__bridge CFURLRef)MakeClickWav(@"pp-press.wav", 24, 1500, 0.85), &pressID);
+    });
+}
++ (BOOL)soundOn { id v = [[NSUserDefaults standardUserDefaults] objectForKey:@"ipodSound"]; return v ? [v boolValue] : YES; }
++ (BOOL)hapticsOn { id v = [[NSUserDefaults standardUserDefaults] objectForKey:@"ipodHaptics"]; return v ? [v boolValue] : YES; }
++ (BOOL)hapticsSupported {
+    @try {
+        NSNumber *n = [[UIDevice currentDevice] valueForKey:@"_feedbackSupportLevel"];
+        return n.integerValue > 0;
+    } @catch (NSException *e) { return YES; }
+}
++ (void)tick {
+    [self setup];
+    if ([self soundOn]) AudioServicesPlaySystemSound(tickID);
+    if ([self hapticsOn]) {
+        static UISelectionFeedbackGenerator *g;
+        if (!g) g = [UISelectionFeedbackGenerator new];
+        [g selectionChanged];
+        [g prepare];
+    }
+}
++ (void)press {
+    [self setup];
+    if ([self soundOn]) AudioServicesPlaySystemSound(pressID);
+    if ([self hapticsOn]) {
+        static UIImpactFeedbackGenerator *g;
+        if (!g) g = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+        [g impactOccurred];
+        [g prepare];
+    }
+}
+@end
+
+#pragma mark wheel
+
+@class WheelView;
+@protocol WheelDelegate <NSObject>
+- (void)wheel:(WheelView *)w rotated:(NSInteger)steps;
+- (void)wheel:(WheelView *)w pressed:(NSInteger)button; // 0 MENU, 1 prev, 2 next, 3 play/pause, 4 centre
+- (void)wheel:(WheelView *)w holdBegan:(NSInteger)button;
+- (void)wheelHoldEnded:(WheelView *)w;
+@end
+
+// returns -1 outside the wheel, 4 for the centre button, 0..3 for MENU / prev / next / play
+static NSInteger WheelZone(CGPoint p, CGPoint c, CGFloat R, CGFloat cr) {
+    CGFloat dx = p.x - c.x, dy = p.y - c.y;
+    CGFloat r = hypot(dx, dy);
+    if (r > R) return -1;
+    if (r <= cr) return 4;
+    CGFloat a = atan2(dy, dx) * 180.0 / M_PI;
+    if (a >= -135 && a < -45) return 0;
+    if (a >= -45 && a < 45) return 2;
+    if (a >= 45 && a < 135) return 3;
+    return 1;
+}
+
+@interface WheelView : UIView
+@property (nonatomic, weak) id<WheelDelegate> delegate;
+@property (nonatomic) BOOL dark;
+@end
+
+@implementation WheelView {
+    NSInteger zone;
+    CGFloat lastAngle, accum, moved;
+    BOOL holding, centerDown;
+    NSTimer *holdTimer;
+}
+- (instancetype)initWithFrame:(CGRect)f {
+    self = [super initWithFrame:f];
+    self.backgroundColor = [UIColor clearColor];
+    self.opaque = NO;
+    self.multipleTouchEnabled = NO;
+    return self;
+}
+- (void)setDark:(BOOL)d { _dark = d; [self setNeedsDisplay]; }
+
+- (void)drawRect:(CGRect)rect {
+    CGContextRef c = UIGraphicsGetCurrentContext();
+    CGFloat W = self.bounds.size.width;
+    CGPoint ctr = CGPointMake(W / 2, self.bounds.size.height / 2);
+    CGFloat R = W / 2 - 1, cr = R * 0.37;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    UIColor *r1 = _dark ? [UIColor colorWithWhite:0.20 alpha:1] : [UIColor colorWithWhite:0.99 alpha:1];
+    UIColor *r2 = _dark ? [UIColor colorWithWhite:0.09 alpha:1] : [UIColor colorWithWhite:0.84 alpha:1];
+    NSArray *ringCols = @[(id)r1.CGColor, (id)r2.CGColor];
+    CGGradientRef g = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)ringCols, NULL);
+    CGContextSaveGState(c);
+    CGContextAddEllipseInRect(c, CGRectMake(ctr.x - R, ctr.y - R, R * 2, R * 2));
+    CGContextClip(c);
+    CGContextDrawLinearGradient(c, g, CGPointMake(ctr.x, ctr.y - R), CGPointMake(ctr.x, ctr.y + R), 0);
+    CGContextRestoreGState(c);
+    CGGradientRelease(g);
+    [(_dark ? [UIColor colorWithWhite:0.32 alpha:1] : [UIColor colorWithWhite:0.72 alpha:1]) setStroke];
+    UIBezierPath *edge = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(ctr.x - R, ctr.y - R, R * 2, R * 2)];
+    edge.lineWidth = 1;
+    [edge stroke];
+
+    // gap + centre button
+    [(_dark ? [UIColor colorWithWhite:0.04 alpha:1] : [UIColor colorWithWhite:0.70 alpha:1]) setFill];
+    [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(ctr.x - cr - 1.5, ctr.y - cr - 1.5, (cr + 1.5) * 2, (cr + 1.5) * 2)] fill];
+    UIColor *c1 = _dark ? [UIColor colorWithWhite:0.17 alpha:1] : [UIColor colorWithWhite:0.97 alpha:1];
+    UIColor *c2 = _dark ? [UIColor colorWithWhite:0.08 alpha:1] : [UIColor colorWithWhite:0.86 alpha:1];
+    if (centerDown) { c1 = _dark ? [UIColor colorWithWhite:0.12 alpha:1] : [UIColor colorWithWhite:0.88 alpha:1]; c2 = _dark ? [UIColor colorWithWhite:0.05 alpha:1] : [UIColor colorWithWhite:0.78 alpha:1]; }
+    NSArray *btnCols = @[(id)c1.CGColor, (id)c2.CGColor];
+    CGGradientRef g2 = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)btnCols, NULL);
+    CGContextSaveGState(c);
+    CGContextAddEllipseInRect(c, CGRectMake(ctr.x - cr, ctr.y - cr, cr * 2, cr * 2));
+    CGContextClip(c);
+    CGContextDrawLinearGradient(c, g2, CGPointMake(ctr.x, ctr.y - cr), CGPointMake(ctr.x, ctr.y + cr), 0);
+    CGContextRestoreGState(c);
+    CGGradientRelease(g2);
+    CGColorSpaceRelease(cs);
+
+    // labels
+    UIColor *lab = _dark ? [UIColor colorWithWhite:0.85 alpha:1] : [UIColor colorWithWhite:0.50 alpha:1];
+    [lab setFill];
+    NSDictionary *at = @{NSFontAttributeName: [UIFont boldSystemFontOfSize:R * 0.115], NSForegroundColorAttributeName: lab};
+    CGSize ms = [@"MENU" sizeWithAttributes:at];
+    [@"MENU" drawAtPoint:CGPointMake(ctr.x - ms.width / 2, ctr.y - R * 0.70 - ms.height / 2) withAttributes:at];
+    CGFloat s = R * 0.085;
+    // previous (two triangles pointing left)
+    UIBezierPath *pv = [UIBezierPath bezierPath];
+    CGFloat lx = ctr.x - R * 0.70;
+    [pv moveToPoint:CGPointMake(lx - s * 0.1, ctr.y - s)]; [pv addLineToPoint:CGPointMake(lx - s * 0.1, ctr.y + s)]; [pv addLineToPoint:CGPointMake(lx - s * 1.2, ctr.y)]; [pv closePath];
+    [pv moveToPoint:CGPointMake(lx + s * 1.1, ctr.y - s)]; [pv addLineToPoint:CGPointMake(lx + s * 1.1, ctr.y + s)]; [pv addLineToPoint:CGPointMake(lx, ctr.y)]; [pv closePath];
+    [pv fill];
+    // next (two triangles pointing right)
+    UIBezierPath *nx = [UIBezierPath bezierPath];
+    CGFloat rx = ctr.x + R * 0.70;
+    [nx moveToPoint:CGPointMake(rx + s * 0.1, ctr.y - s)]; [nx addLineToPoint:CGPointMake(rx + s * 0.1, ctr.y + s)]; [nx addLineToPoint:CGPointMake(rx + s * 1.2, ctr.y)]; [nx closePath];
+    [nx moveToPoint:CGPointMake(rx - s * 1.1, ctr.y - s)]; [nx addLineToPoint:CGPointMake(rx - s * 1.1, ctr.y + s)]; [nx addLineToPoint:CGPointMake(rx, ctr.y)]; [nx closePath];
+    [nx fill];
+    // play / pause
+    UIBezierPath *pp = [UIBezierPath bezierPath];
+    CGFloat by = ctr.y + R * 0.70;
+    [pp moveToPoint:CGPointMake(ctr.x - s * 1.5, by - s)]; [pp addLineToPoint:CGPointMake(ctr.x - s * 1.5, by + s)]; [pp addLineToPoint:CGPointMake(ctr.x - s * 0.1, by)]; [pp closePath];
+    [pp appendPath:[UIBezierPath bezierPathWithRect:CGRectMake(ctr.x + s * 0.35, by - s, s * 0.45, s * 2)]];
+    [pp appendPath:[UIBezierPath bezierPathWithRect:CGRectMake(ctr.x + s * 1.15, by - s, s * 0.45, s * 2)]];
+    [pp fill];
+}
+
+- (void)holdFire { holding = YES; [self.delegate wheel:self holdBegan:zone]; }
+
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)e {
+    UITouch *t = touches.anyObject;
+    CGPoint p = [t locationInView:self];
+    CGFloat R = self.bounds.size.width / 2 - 1;
+    CGPoint ctr = CGPointMake(self.bounds.size.width / 2, self.bounds.size.height / 2);
+    zone = WheelZone(p, ctr, R, R * 0.37);
+    accum = 0; moved = 0; holding = NO;
+    lastAngle = atan2(p.y - ctr.y, p.x - ctr.x);
+    centerDown = (zone == 4);
+    if (centerDown) [self setNeedsDisplay];
+    if (zone == 1 || zone == 2) holdTimer = [NSTimer scheduledTimerWithTimeInterval:0.45 target:self selector:@selector(holdFire) userInfo:nil repeats:NO];
+}
+
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)e {
+    if (zone < 0 || zone == 4) return;
+    UITouch *t = touches.anyObject;
+    CGPoint p = [t locationInView:self];
+    CGPoint ctr = CGPointMake(self.bounds.size.width / 2, self.bounds.size.height / 2);
+    CGFloat a = atan2(p.y - ctr.y, p.x - ctr.x);
+    CGFloat d = a - lastAngle;
+    while (d > M_PI) d -= 2 * M_PI;
+    while (d < -M_PI) d += 2 * M_PI;
+    lastAngle = a;
+    moved += fabs(d);
+    if (moved < 0.14) return;               // still a tap
+    if (holdTimer) { [holdTimer invalidate]; holdTimer = nil; }
+    if (holding) return;
+    accum += d;
+    const CGFloat step = 0.30;
+    NSInteger steps = (NSInteger)(accum / step);
+    if (steps != 0) {
+        accum -= steps * step;
+        [self.delegate wheel:self rotated:steps];
+    }
+}
+
+- (void)finish:(BOOL)cancelled {
+    [holdTimer invalidate]; holdTimer = nil;
+    BOOL wasHolding = holding;
+    holding = NO;
+    BOOL wasCenter = centerDown;
+    centerDown = NO;
+    if (wasCenter) [self setNeedsDisplay];
+    if (wasHolding) { [self.delegate wheelHoldEnded:self]; return; }
+    if (!cancelled && zone >= 0 && moved < 0.14) [self.delegate wheel:self pressed:zone];
+    zone = -1;
+}
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)e { [self finish:NO]; }
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)e { [self finish:YES]; }
+@end
+
+#pragma mark LCD pieces
+
+@interface IPodItem : NSObject
+@property (nonatomic, copy) NSString *text, *value;
+@property (nonatomic) BOOL chevron;
+@property (nonatomic, copy) void (^action)(void);
+@end
+@implementation IPodItem
+@end
+
+@interface IPodScreen : NSObject
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, strong) NSArray<IPodItem *> *items;
+@property (nonatomic) NSInteger sel;
+@property (nonatomic) BOOL nowPlaying;
+@property (nonatomic, copy) NSArray<IPodItem *> *(^rebuild)(void);
+@end
+@implementation IPodScreen
+@end
+
+@interface IPodCell : UITableViewCell
+@property (nonatomic, strong) UILabel *lbl, *val, *chev;
+@property (nonatomic, strong) CAGradientLayer *selG;
+- (void)setItem:(IPodItem *)it selected:(BOOL)sel;
+@end
+@implementation IPodCell
+- (instancetype)initWithStyle:(UITableViewCellStyle)s reuseIdentifier:(NSString *)r {
+    self = [super initWithStyle:UITableViewCellStyleDefault reuseIdentifier:r];
+    self.backgroundColor = [UIColor whiteColor];
+    self.selectionStyle = UITableViewCellSelectionStyleNone;
+    _selG = [CAGradientLayer layer];
+    _selG.colors = @[(id)[UIColor colorWithRed:0.30 green:0.62 blue:0.96 alpha:1].CGColor, (id)[UIColor colorWithRed:0.10 green:0.42 blue:0.84 alpha:1].CGColor];
+    [self.contentView.layer insertSublayer:_selG atIndex:0];
+    _lbl = [UILabel new]; _lbl.font = [UIFont boldSystemFontOfSize:15];
+    _val = [UILabel new]; _val.font = [UIFont boldSystemFontOfSize:13]; _val.textAlignment = NSTextAlignmentRight;
+    _chev = [UILabel new]; _chev.text = @"\u203A"; _chev.font = [UIFont boldSystemFontOfSize:22]; _chev.textAlignment = NSTextAlignmentCenter;
+    [self.contentView addSubview:_lbl]; [self.contentView addSubview:_val]; [self.contentView addSubview:_chev];
+    return self;
+}
+- (void)setItem:(IPodItem *)it selected:(BOOL)sel {
+    _lbl.text = it.text;
+    _val.text = it.value;
+    _chev.hidden = !it.chevron;
+    _selG.hidden = !sel;
+    UIColor *fg = sel ? [UIColor whiteColor] : [UIColor blackColor];
+    _lbl.textColor = fg;
+    _val.textColor = sel ? [UIColor whiteColor] : [UIColor colorWithWhite:0.45 alpha:1];
+    _chev.textColor = sel ? [UIColor whiteColor] : [UIColor colorWithWhite:0.45 alpha:1];
+    [self setNeedsLayout];
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat W = self.contentView.bounds.size.width, H = self.contentView.bounds.size.height;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _selG.frame = self.contentView.bounds;
+    [CATransaction commit];
+    CGFloat right = _chev.hidden ? 8 : 22;
+    _chev.frame = CGRectMake(W - 20, -1, 16, H);
+    _val.frame = CGRectMake(W - right - 130, 0, 130, H);
+    _lbl.frame = CGRectMake(10, 0, W - right - 20 - (_val.text.length ? 100 : 0), H);
+}
+@end
+
+@interface BatteryView : UIView
+@end
+@implementation BatteryView
+- (instancetype)initWithFrame:(CGRect)f {
+    self = [super initWithFrame:f];
+    self.backgroundColor = [UIColor clearColor];
+    self.opaque = NO;
+    [UIDevice currentDevice].batteryMonitoringEnabled = YES;
+    return self;
+}
+- (void)drawRect:(CGRect)r {
+    float lvl = [UIDevice currentDevice].batteryLevel;
+    if (lvl < 0) lvl = 1;
+    CGFloat W = self.bounds.size.width, H = self.bounds.size.height;
+    CGRect body = CGRectMake(0.5, 0.5, W - 3.5, H - 1);
+    UIBezierPath *o = [UIBezierPath bezierPathWithRoundedRect:body cornerRadius:2];
+    [[UIColor colorWithWhite:0.38 alpha:1] setStroke];
+    o.lineWidth = 1;
+    [o stroke];
+    [[UIColor colorWithWhite:0.38 alpha:1] setFill];
+    [[UIBezierPath bezierPathWithRect:CGRectMake(W - 3, H * 0.3, 2.5, H * 0.4)] fill];
+    UIColor *fill = lvl < 0.2 ? [UIColor colorWithRed:0.85 green:0.2 blue:0.2 alpha:1] : [UIColor colorWithRed:0.33 green:0.75 blue:0.33 alpha:1];
+    [fill setFill];
+    [[UIBezierPath bezierPathWithRect:CGRectMake(2, 2, (body.size.width - 3) * lvl, H - 4)] fill];
+}
+@end
+
+@interface IPodNPView : UIView
+@property (nonatomic) BOOL scrub;
+@property (nonatomic) float volume;
+- (void)refresh;
+- (void)update;
+- (void)showVolumeFor:(NSTimeInterval)sec;
+@end
+
+@implementation IPodNPView {
+    UIImageView *art;
+    UILabel *artPh, *titleL, *artistL, *albumL, *countL, *curL, *remL;
+    UIView *barBg, *barFill, *knob;
+    CAGradientLayer *fillG;
+    BOOL showVol;
+    NSTimer *volTimer;
+}
+- (instancetype)initWithFrame:(CGRect)f {
+    self = [super initWithFrame:f];
+    self.backgroundColor = [UIColor whiteColor];
+    art = [[UIImageView alloc] initWithFrame:CGRectMake(12, 10, 104, 104)];
+    art.contentMode = UIViewContentModeScaleAspectFill;
+    art.clipsToBounds = YES;
+    art.backgroundColor = [UIColor colorWithWhite:0.86 alpha:1];
+    art.layer.borderColor = [UIColor colorWithWhite:0.6 alpha:1].CGColor;
+    art.layer.borderWidth = 0.5;
+    [self addSubview:art];
+    artPh = [[UILabel alloc] initWithFrame:art.bounds];
+    artPh.text = @"\u266A"; artPh.font = [UIFont systemFontOfSize:44]; artPh.textAlignment = NSTextAlignmentCenter; artPh.textColor = [UIColor colorWithWhite:0.6 alpha:1];
+    [art addSubview:artPh];
+    titleL = [[UILabel alloc] initWithFrame:CGRectMake(128, 10, 182, 40)];
+    titleL.font = [UIFont boldSystemFontOfSize:15]; titleL.numberOfLines = 2; titleL.textColor = [UIColor blackColor];
+    artistL = [[UILabel alloc] initWithFrame:CGRectMake(128, 54, 182, 18)];
+    artistL.font = [UIFont boldSystemFontOfSize:13]; artistL.textColor = [UIColor colorWithWhite:0.33 alpha:1];
+    albumL = [[UILabel alloc] initWithFrame:CGRectMake(128, 74, 182, 18)];
+    albumL.font = [UIFont systemFontOfSize:13]; albumL.textColor = [UIColor colorWithWhite:0.45 alpha:1];
+    countL = [[UILabel alloc] initWithFrame:CGRectMake(128, 98, 182, 16)];
+    countL.font = [UIFont systemFontOfSize:11]; countL.textColor = [UIColor colorWithWhite:0.55 alpha:1];
+    for (UIView *v in @[titleL, artistL, albumL, countL]) [self addSubview:v];
+    barBg = [[UIView alloc] initWithFrame:CGRectMake(14, 150, 292, 11)];
+    barBg.backgroundColor = [UIColor colorWithWhite:0.93 alpha:1];
+    barBg.layer.cornerRadius = 5.5;
+    barBg.layer.borderColor = [UIColor colorWithWhite:0.55 alpha:1].CGColor;
+    barBg.layer.borderWidth = 1;
+    barBg.clipsToBounds = YES;
+    [self addSubview:barBg];
+    barFill = [UIView new];
+    fillG = [CAGradientLayer layer];
+    fillG.colors = @[(id)[UIColor colorWithRed:0.45 green:0.75 blue:1 alpha:1].CGColor, (id)[UIColor colorWithRed:0.12 green:0.45 blue:0.88 alpha:1].CGColor];
+    [barFill.layer addSublayer:fillG];
+    [barBg addSubview:barFill];
+    knob = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 11, 11)];
+    knob.backgroundColor = [UIColor whiteColor];
+    knob.layer.borderColor = [UIColor colorWithWhite:0.4 alpha:1].CGColor;
+    knob.layer.borderWidth = 1;
+    knob.layer.cornerRadius = 5.5;
+    knob.hidden = YES;
+    [self addSubview:knob];
+    curL = [[UILabel alloc] initWithFrame:CGRectMake(14, 166, 90, 16)];
+    curL.font = [UIFont boldSystemFontOfSize:12]; curL.textColor = [UIColor colorWithWhite:0.35 alpha:1];
+    remL = [[UILabel alloc] initWithFrame:CGRectMake(216, 166, 90, 16)];
+    remL.font = [UIFont boldSystemFontOfSize:12]; remL.textColor = [UIColor colorWithWhite:0.35 alpha:1]; remL.textAlignment = NSTextAlignmentRight;
+    [self addSubview:curL]; [self addSubview:remL];
+    return self;
+}
+- (void)setScrub:(BOOL)s { _scrub = s; [self update]; }
+- (void)showVolumeFor:(NSTimeInterval)sec {
+    showVol = YES;
+    [volTimer invalidate];
+    volTimer = [NSTimer scheduledTimerWithTimeInterval:sec target:self selector:@selector(hideVol) userInfo:nil repeats:NO];
+    [self update];
+}
+- (void)hideVol { showVol = NO; [self update]; }
+- (void)refresh {
+    Engine *e = [Engine shared];
+    Track *t = [e current];
+    titleL.text = t ? t.title : @"No song";
+    artistL.text = t ? (t.artist.length ? t.artist : @"Unknown Artist") : @"";
+    albumL.text = t ? (t.album.length ? t.album : @"Unknown Album") : @"";
+    countL.text = t ? [NSString stringWithFormat:@"%ld of %lu", (long)e.idx + 1, (unsigned long)e.tracks.count] : @"";
+    art.image = e.coverImg;
+    artPh.hidden = (e.coverImg != nil);
+    [self update];
+}
+- (void)update {
+    Engine *e = [Engine shared];
+    AVAudioPlayer *p = e.player;
+    CGFloat W = barBg.bounds.size.width, H = barBg.bounds.size.height;
+    CGFloat frac;
+    if (showVol) {
+        frac = _volume;
+        curL.text = @"\U0001F508"; remL.text = @"\U0001F50A";
+        curL.textAlignment = NSTextAlignmentLeft;
+        knob.hidden = YES;
+    } else {
+        NSTimeInterval cur = p.currentTime, dur = p.duration;
+        frac = dur > 0 ? cur / dur : 0;
+        curL.text = Fmt(cur);
+        remL.text = [@"-" stringByAppendingString:Fmt(MAX(0, dur - cur))];
+        knob.hidden = !_scrub;
+    }
+    frac = MAX(0, MIN(1, frac));
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    barFill.frame = CGRectMake(0, 0, W * frac, H);
+    fillG.frame = barFill.bounds;
+    [CATransaction commit];
+    knob.center = CGPointMake(CGRectGetMinX(barBg.frame) + W * frac, CGRectGetMidY(barBg.frame));
+}
+@end
+
+#pragma mark iPod screen controller
+
+@interface IPodVC : UIViewController <WheelDelegate, UITableViewDataSource, UITableViewDelegate>
+@end
+
+@implementation IPodVC {
+    UIView *bodyV, *bezelV, *lcd, *content, *header, *scrollTrack, *scrollThumb;
+    CAGradientLayer *bodyGrad, *headGrad;
+    UILabel *titleL;
+    IconView *playInd;
+    BatteryView *battery;
+    UITableView *listT;
+    IPodNPView *np;
+    WheelView *wheel;
+    UIButton *closeB;
+    MPVolumeView *volView;
+    NSMutableArray<IPodScreen *> *stack;
+    NSTimer *seekTimer;
+    BOOL scrubMode;
+    NSTimeInterval lastRot, lastVolT;
+    NSInteger holdN;
+    float vol;
+}
+
+- (UIStatusBarStyle)preferredStatusBarStyle { return UIStatusBarStyleLightContent; }
+- (BOOL)darkTheme { return [[NSUserDefaults standardUserDefaults] integerForKey:@"ipodTheme"] == 1; }
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor blackColor];
+    stack = [NSMutableArray new];
+
+    bodyV = [UIView new];
+    bodyV.clipsToBounds = YES;
+    bodyGrad = [CAGradientLayer layer];
+    [bodyV.layer addSublayer:bodyGrad];
+    [self.view addSubview:bodyV];
+    bezelV = [UIView new];
+    bezelV.backgroundColor = [UIColor blackColor];
+    [bodyV addSubview:bezelV];
+
+    lcd = [UIView new];
+    lcd.backgroundColor = [UIColor whiteColor];
+    lcd.clipsToBounds = YES;
+    lcd.layer.cornerRadius = 4;
+    [bezelV addSubview:lcd];
+    content = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 320, 240)];
+    content.backgroundColor = [UIColor whiteColor];
+    [lcd addSubview:content];
+
+    header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 320, 24)];
+    headGrad = [CAGradientLayer layer];
+    headGrad.colors = @[(id)[UIColor colorWithWhite:0.97 alpha:1].CGColor, (id)[UIColor colorWithWhite:0.78 alpha:1].CGColor];
+    headGrad.frame = header.bounds;
+    [header.layer addSublayer:headGrad];
+    UIView *hl = [[UIView alloc] initWithFrame:CGRectMake(0, 23, 320, 1)];
+    hl.backgroundColor = [UIColor colorWithWhite:0.55 alpha:1];
+    [header addSubview:hl];
+    titleL = [[UILabel alloc] initWithFrame:CGRectMake(60, 0, 200, 24)];
+    titleL.font = [UIFont boldSystemFontOfSize:16]; titleL.textAlignment = NSTextAlignmentCenter; titleL.textColor = [UIColor blackColor];
+    [header addSubview:titleL];
+    playInd = [IconView icon:IconPlay];
+    playInd.color = [UIColor blackColor];
+    playInd.frame = CGRectMake(8, 5, 14, 14);
+    [header addSubview:playInd];
+    battery = [[BatteryView alloc] initWithFrame:CGRectMake(320 - 8 - 26, 7, 26, 11)];
+    [header addSubview:battery];
+
+    listT = [[UITableView alloc] initWithFrame:CGRectMake(0, 24, 320, 216) style:UITableViewStylePlain];
+    listT.dataSource = self; listT.delegate = self;
+    listT.rowHeight = 22;
+    listT.separatorStyle = UITableViewCellSeparatorStyleNone;
+    listT.scrollEnabled = NO;
+    listT.userInteractionEnabled = NO;
+    listT.showsVerticalScrollIndicator = NO;
+    listT.backgroundColor = [UIColor whiteColor];
+    listT.estimatedRowHeight = 0;
+    [content addSubview:listT];
+    np = [[IPodNPView alloc] initWithFrame:CGRectMake(0, 24, 320, 216)];
+    np.hidden = YES;
+    [content addSubview:np];
+    scrollTrack = [[UIView alloc] initWithFrame:CGRectMake(311, 29, 5, 206)];
+    scrollTrack.backgroundColor = [UIColor colorWithWhite:0 alpha:0.08];
+    scrollTrack.layer.cornerRadius = 2.5;
+    scrollTrack.userInteractionEnabled = NO;
+    scrollThumb = [UIView new];
+    scrollThumb.backgroundColor = [UIColor colorWithWhite:0.45 alpha:0.9];
+    scrollThumb.layer.cornerRadius = 2.5;
+    [scrollTrack addSubview:scrollThumb];
+    [content addSubview:header];
+    [content addSubview:scrollTrack];
+
+    wheel = [WheelView new];
+    wheel.delegate = self;
+    [bodyV addSubview:wheel];
+
+    closeB = IconBtn(self.view, IconChevDown, self, @selector(closeTap));
+    TintBtn(closeB, WHITEA(0.7));
+
+    volView = [[MPVolumeView alloc] initWithFrame:CGRectMake(-400, -400, 120, 40)];
+    volView.alpha = 0.01;
+    [self.view addSubview:volView];
+    vol = [AVAudioSession sharedInstance].outputVolume;
+
+    [stack addObject:[self rootScreen]];
+    [self applyTheme];
+    [self showTop];
+    for (NSString *n in @[kTrack, kPlay, kLib])
+        [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(engineChanged) name:n object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(onTick) name:kTick object:nil];
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [seekTimer invalidate]; seekTimer = nil;
+}
+
+- (void)applyTheme {
+    BOOL dark = [self darkTheme];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    bodyGrad.colors = dark
+        ? @[(id)[UIColor colorWithWhite:0.20 alpha:1].CGColor, (id)[UIColor colorWithWhite:0.08 alpha:1].CGColor]
+        : @[(id)[UIColor colorWithRed:0.90 green:0.91 blue:0.92 alpha:1].CGColor, (id)[UIColor colorWithRed:0.74 green:0.76 blue:0.78 alpha:1].CGColor];
+    [CATransaction commit];
+    wheel.dark = dark;
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGFloat W = self.view.bounds.size.width, H = self.view.bounds.size.height;
+    CGFloat top = MAX(self.view.safeAreaInsets.top, 20), bot = self.view.safeAreaInsets.bottom;
+    CGFloat availH = H - top - 44 - bot - 12;
+    CGFloat bw = MIN(W - 28, availH * 0.6);
+    CGFloat bh = bw / 0.6;
+    CGFloat bx = (W - bw) / 2, by = top + 44 + (availH - bh) / 2;
+    bodyV.frame = CGRectMake(bx, by, bw, bh);
+    bodyV.layer.cornerRadius = bw * 0.07;
+    bodyGrad.frame = bodyV.bounds;
+    CGFloat bezelW = bw * 0.83, pad = bw * 0.016;
+    CGFloat lcdW = bezelW - 2 * pad, lcdH = lcdW * 0.75;
+    bezelV.frame = CGRectMake(bw * 0.085, bw * 0.085, bezelW, lcdH + 2 * pad);
+    bezelV.layer.cornerRadius = bw * 0.025;
+    lcd.transform = CGAffineTransformIdentity;
+    lcd.bounds = CGRectMake(0, 0, 320, 240);
+    lcd.center = CGPointMake(CGRectGetMidX(bezelV.bounds), CGRectGetMidY(bezelV.bounds));
+    lcd.transform = CGAffineTransformMakeScale(lcdW / 320.0, lcdW / 320.0);
+    CGFloat d = bw * 0.74;
+    CGFloat rem = bh - CGRectGetMaxY(bezelV.frame);
+    wheel.frame = CGRectMake((bw - d) / 2, CGRectGetMaxY(bezelV.frame) + (rem - d) / 2, d, d);
+    PlaceBtn(closeB, CGRectMake(W / 2 - 40, top - 2, 80, 40), 10);
+}
+
+#pragma mark screens
+
+- (IPodItem *)item:(NSString *)t chev:(BOOL)c value:(NSString *)v action:(void (^)(IPodVC *))a {
+    IPodItem *it = [IPodItem new];
+    it.text = t; it.chevron = c; it.value = v;
+    __weak IPodVC *ws = self;
+    it.action = ^{ IPodVC *s = ws; if (s && a) a(s); };
+    return it;
+}
+
+- (IPodScreen *)screen:(NSString *)title items:(NSArray<IPodItem *> *)items {
+    IPodScreen *s = [IPodScreen new];
+    s.title = title; s.items = items;
+    return s;
+}
+
+- (IPodScreen *)rootScreen {
+    IPodScreen *s = [IPodScreen new];
+    s.title = @"iPod";
+    __weak IPodVC *ws = self;
+    s.rebuild = ^NSArray<IPodItem *> *{ return [ws rootItems]; };
+    s.items = s.rebuild();
+    return s;
+}
+
+- (NSArray<IPodItem *> *)rootItems {
+    NSMutableArray *a = [NSMutableArray new];
+    [a addObject:[self item:@"Music" chev:YES value:nil action:^(IPodVC *v) { [v push:[v musicScreen]]; }]];
+    [a addObject:[self item:@"Shuffle Songs" chev:NO value:nil action:^(IPodVC *v) { [v shuffleAll]; }]];
+    [a addObject:[self item:@"Settings" chev:YES value:nil action:^(IPodVC *v) { [v push:[v settingsScreen]]; }]];
+    if ([Engine shared].current)
+        [a addObject:[self item:@"Now Playing" chev:YES value:nil action:^(IPodVC *v) { [v push:[v nowPlayingScreen]]; }]];
+    return a;
+}
+
+- (IPodScreen *)nowPlayingScreen {
+    IPodScreen *s = [IPodScreen new];
+    s.title = @"Now Playing"; s.nowPlaying = YES;
+    return s;
+}
+
+- (IPodScreen *)musicScreen {
+    NSArray *items = @[
+        [self item:@"Recently Played" chev:YES value:nil action:^(IPodVC *v) { [v push:[v songsScreen:@"Recently Played" tracks:[[Engine shared] recentTracks]]]; }],
+        [self item:@"Most Played" chev:YES value:nil action:^(IPodVC *v) { [v push:[v songsScreen:@"Most Played" tracks:[[Engine shared] mostPlayed]]]; }],
+        [self item:@"Favorites" chev:YES value:nil action:^(IPodVC *v) { [v push:[v songsScreen:@"Favorites" tracks:[[Engine shared] favoriteTracks]]]; }],
+        [self item:@"Artists" chev:YES value:nil action:^(IPodVC *v) { [v push:[v groupScreen:@"Artists" byAlbum:NO]]; }],
+        [self item:@"Albums" chev:YES value:nil action:^(IPodVC *v) { [v push:[v groupScreen:@"Albums" byAlbum:YES]]; }],
+        [self item:@"Songs" chev:YES value:nil action:^(IPodVC *v) {
+            NSArray *sorted = [[Engine shared].tracks sortedArrayUsingComparator:^NSComparisonResult(Track *a, Track *b) { return [a.title localizedCaseInsensitiveCompare:b.title]; }];
+            [v push:[v songsScreen:@"Songs" tracks:sorted]];
+        }]
+    ];
+    return [self screen:@"Music" items:items];
+}
+
+- (IPodScreen *)songsScreen:(NSString *)title tracks:(NSArray<Track *> *)tracks {
+    NSMutableArray *items = [NSMutableArray new];
+    for (Track *t in tracks) {
+        [items addObject:[self item:t.title chev:NO value:nil action:^(IPodVC *v) {
+            [[Engine shared] playTrack:t];
+            [v push:[v nowPlayingScreen]];
+        }]];
+    }
+    if (!items.count) [items addObject:[self item:@"No songs" chev:NO value:nil action:nil]];
+    return [self screen:title items:items];
+}
+
+- (IPodScreen *)groupScreen:(NSString *)title byAlbum:(BOOL)album {
+    NSMutableDictionary<NSString *, NSMutableArray<Track *> *> *g = [NSMutableDictionary new];
+    for (Track *t in [Engine shared].tracks) {
+        NSString *k = album ? t.album : t.artist;
+        if (!k.length) k = album ? @"Unknown Album" : @"Unknown Artist";
+        if (!g[k]) g[k] = [NSMutableArray new];
+        [g[k] addObject:t];
+    }
+    NSArray *keys = [g.allKeys sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+    NSMutableArray *items = [NSMutableArray new];
+    for (NSString *k in keys) {
+        NSArray *tr = g[k];
+        [items addObject:[self item:k chev:YES value:nil action:^(IPodVC *v) { [v push:[v songsScreen:k tracks:tr]]; }]];
+    }
+    if (!items.count) [items addObject:[self item:@"Empty" chev:NO value:nil action:nil]];
+    return [self screen:title items:items];
+}
+
+- (IPodScreen *)settingsScreen {
+    IPodScreen *s = [IPodScreen new];
+    s.title = @"Settings";
+    __weak IPodVC *ws = self;
+    s.rebuild = ^NSArray<IPodItem *> *{
+        IPodVC *v = ws;
+        Engine *e = [Engine shared];
+        NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+        NSString *hap = [Clicker hapticsSupported] ? ([Clicker hapticsOn] ? @"On" : @"Off") : @"Not supported";
+        return @[
+            [v item:@"Shuffle" chev:NO value:(e.shuffleOn ? @"Songs" : @"Off") action:^(IPodVC *x) { [Engine shared].shuffleOn = ![Engine shared].shuffleOn; [x settingsChanged]; }],
+            [v item:@"Repeat" chev:NO value:(e.repeatMode == 0 ? @"Off" : (e.repeatMode == 1 ? @"All" : @"One")) action:^(IPodVC *x) { Engine *g = [Engine shared]; g.repeatMode = (g.repeatMode + 1) % 3; [x settingsChanged]; }],
+            [v item:@"Sleep Timer" chev:NO value:(e.sleepMin ? [NSString stringWithFormat:@"%ld min", (long)e.sleepMin] : @"Off") action:^(IPodVC *x) { [[Engine shared] cycleSleep]; [x settingsChanged]; }],
+            [v item:@"Clicker Sound" chev:NO value:([Clicker soundOn] ? @"On" : @"Off") action:^(IPodVC *x) { [[NSUserDefaults standardUserDefaults] setBool:![Clicker soundOn] forKey:@"ipodSound"]; [x settingsChanged]; }],
+            [v item:@"Haptics" chev:NO value:hap action:^(IPodVC *x) { [[NSUserDefaults standardUserDefaults] setBool:![Clicker hapticsOn] forKey:@"ipodHaptics"]; [x settingsChanged]; }],
+            [v item:@"Theme" chev:NO value:([d integerForKey:@"ipodTheme"] == 1 ? @"Black" : @"Silver") action:^(IPodVC *x) {
+                NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+                [u setInteger:([u integerForKey:@"ipodTheme"] == 1 ? 0 : 1) forKey:@"ipodTheme"];
+                [x applyTheme]; [x settingsChanged];
+            }]
+        ];
+    };
+    s.items = s.rebuild();
+    return s;
+}
+
+- (void)settingsChanged { [self showTop]; }
+
+- (void)shuffleAll {
+    Engine *e = [Engine shared];
+    if (!e.tracks.count) return;
+    e.shuffleOn = YES;
+    [e playIndex:arc4random_uniform((uint32_t)e.tracks.count) autoplay:YES];
+    [self push:[self nowPlayingScreen]];
+}
+
+#pragma mark navigation
+
+- (void)transition:(int)dir change:(void (^)(void))change {
+    UIView *snap = [content snapshotViewAfterScreenUpdates:NO];
+    snap.frame = content.frame;
+    [lcd addSubview:snap];
+    change();
+    [self showTop];
+    content.transform = CGAffineTransformMakeTranslation(dir * 320, 0);
+    [UIView animateWithDuration:0.24 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+        self->content.transform = CGAffineTransformIdentity;
+        snap.transform = CGAffineTransformMakeTranslation(-dir * 320, 0);
+    } completion:^(BOOL f) { [snap removeFromSuperview]; }];
+}
+
+- (void)push:(IPodScreen *)s {
+    if (s.nowPlaying && stack.lastObject.nowPlaying) return;
+    [self transition:1 change:^{ [self->stack addObject:s]; }];
+}
+
+- (void)pop {
+    if (stack.count <= 1) return;
+    [self transition:-1 change:^{ [self->stack removeLastObject]; }];
+}
+
+- (void)showTop {
+    IPodScreen *s = stack.lastObject;
+    if (s.rebuild) s.items = s.rebuild();
+    titleL.text = s.title;
+    listT.hidden = s.nowPlaying;
+    np.hidden = !s.nowPlaying;
+    scrollTrack.hidden = s.nowPlaying;
+    if (s.nowPlaying) { scrubMode = NO; np.scrub = NO; [np refresh]; }
+    else {
+        [listT reloadData];
+        if (s.sel < (NSInteger)s.items.count) {
+            [listT layoutIfNeeded];
+            [listT scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:s.sel inSection:0] atScrollPosition:UITableViewScrollPositionMiddle animated:NO];
+        }
+        [self updateScrollbar];
+    }
+    [self updateHeader];
+}
+
+- (void)updateHeader {
+    Engine *e = [Engine shared];
+    playInd.hidden = ([e current] == nil);
+    playInd.type = e.isPlaying ? IconPlay : IconPause;
+    [battery setNeedsDisplay];
+}
+
+- (void)updateScrollbar {
+    IPodScreen *s = stack.lastObject;
+    NSInteger n = s.items.count;
+    CGFloat vis = 9.5;
+    if (n <= vis) { scrollTrack.hidden = YES; return; }
+    scrollTrack.hidden = s.nowPlaying;
+    CGFloat H = scrollTrack.bounds.size.height;
+    CGFloat th = MAX(16, H * vis / n);
+    CGFloat y = (H - th) * ((CGFloat)s.sel / MAX(1, n - 1));
+    scrollThumb.frame = CGRectMake(0, y, 5, th);
+}
+
+- (void)engineChanged {
+    IPodScreen *s = stack.lastObject;
+    if (s.rebuild) { s.items = s.rebuild(); [listT reloadData]; }
+    if (s.nowPlaying) [np refresh];
+    [self updateHeader];
+}
+
+- (void)onTick {
+    if (stack.lastObject.nowPlaying && !scrubMode) [np update];
+    else if (stack.lastObject.nowPlaying) [np update];
+}
+
+#pragma mark table
+
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s { return stack.lastObject.items.count; }
+- (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
+    IPodCell *c = [tv dequeueReusableCellWithIdentifier:@"i"];
+    if (!c) c = [[IPodCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"i"];
+    IPodScreen *s = stack.lastObject;
+    [c setItem:s.items[ip.row] selected:(ip.row == s.sel)];
+    return c;
+}
+
+- (void)moveSel:(NSInteger)delta {
+    IPodScreen *s = stack.lastObject;
+    NSInteger n = s.items.count;
+    if (!n || s.nowPlaying) return;
+    NSInteger old = s.sel, ns = MAX(0, MIN(n - 1, old + delta));
+    if (ns == old) return;
+    s.sel = ns;
+    NSMutableArray *rows = [NSMutableArray arrayWithObject:[NSIndexPath indexPathForRow:ns inSection:0]];
+    [rows addObject:[NSIndexPath indexPathForRow:old inSection:0]];
+    [UIView performWithoutAnimation:^{ [self->listT reloadRowsAtIndexPaths:rows withRowAnimation:UITableViewRowAnimationNone]; }];
+    [listT scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:ns inSection:0] atScrollPosition:UITableViewScrollPositionNone animated:NO];
+    [self updateScrollbar];
+    [Clicker tick];
+}
+
+#pragma mark wheel
+
+- (void)changeVolume:(CGFloat)d {
+    NSTimeInterval now = CACurrentMediaTime();
+    if (now - lastVolT > 3) vol = [AVAudioSession sharedInstance].outputVolume;
+    lastVolT = now;
+    vol = MAX(0, MIN(1, vol + d));
+    UISlider *sl = nil;
+    for (UIView *v in volView.subviews) if ([v isKindOfClass:[UISlider class]]) { sl = (UISlider *)v; break; }
+    if (sl) [sl setValue:vol animated:NO]; else [Engine shared].player.volume = vol;
+    np.volume = vol;
+    [np showVolumeFor:1.8];
+    [Clicker tick];
+}
+
+- (void)wheel:(WheelView *)w rotated:(NSInteger)steps {
+    IPodScreen *s = stack.lastObject;
+    NSTimeInterval now = CACurrentMediaTime();
+    NSTimeInterval dt = now - lastRot;
+    lastRot = now;
+    if (s.nowPlaying) {
+        if (scrubMode) {
+            Engine *e = [Engine shared];
+            AVAudioPlayer *p = e.player;
+            if (!p) return;
+            NSTimeInterval t = MAX(0, MIN(p.duration - 0.5, p.currentTime + steps * 4.0));
+            [e seek:t];
+            [np update];
+            [Clicker tick];
+        } else {
+            [self changeVolume:steps / 24.0];
+        }
+        return;
+    }
+    NSInteger mult = 1;
+    if (s.items.count > 40) mult = dt < 0.03 ? 5 : (dt < 0.06 ? 3 : (dt < 0.1 ? 2 : 1));
+    [self moveSel:steps * mult];
+}
+
+- (void)wheel:(WheelView *)w pressed:(NSInteger)button {
+    Engine *e = [Engine shared];
+    [Clicker press];
+    switch (button) {
+        case 0: [self pop]; break;
+        case 1: [e prev]; break;
+        case 2: [e next]; break;
+        case 3:
+            if (!e.player && e.tracks.count) [e playIndex:MAX(0, e.idx) autoplay:YES];
+            else [e togglePlay];
+            break;
+        case 4: {
+            IPodScreen *s = stack.lastObject;
+            if (s.nowPlaying) { scrubMode = !scrubMode; np.scrub = scrubMode; }
+            else if (s.sel < (NSInteger)s.items.count) {
+                IPodItem *it = s.items[s.sel];
+                if (it.action) it.action();
+            }
+            break;
+        }
+    }
+}
+
+- (void)wheel:(WheelView *)w holdBegan:(NSInteger)button {
+    holdN = 0;
+    [Clicker press];
+    __weak IPodVC *ws = self;
+    NSInteger dir = (button == 2) ? 1 : -1;
+    seekTimer = [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *t) {
+        IPodVC *s = ws;
+        if (!s) { [t invalidate]; return; }
+        Engine *e = [Engine shared];
+        AVAudioPlayer *p = e.player;
+        if (!p) return;
+        s->holdN++;
+        NSTimeInterval step = MIN(6.0, 1.0 + s->holdN * 0.25);
+        [e seek:MAX(0, MIN(p.duration - 0.5, p.currentTime + dir * step))];
+    }];
+}
+
+- (void)wheelHoldEnded:(WheelView *)w { [seekTimer invalidate]; seekTimer = nil; }
+
+- (void)closeTap { [self dismissViewControllerAnimated:YES completion:nil]; }
+@end
+
+
 @interface LyricCell : UITableViewCell
 @property (nonatomic, strong) UILabel *lbl;
 @end
@@ -2113,7 +3033,8 @@ static const CGFloat kRankH = 228;
 @implementation PlayerVC {
     UIImageView *coverView;
     UILabel *placeholder, *titleL, *badgeL, *artistL, *curL, *durL;
-    UILabel *shufL, *sleepL, *repL;
+    UILabel *shufL, *sleepL, *repL, *podL;
+    UIButton *podB;
     UIView *fadeV, *grab, *card, *menuV, *menuDim, *menuDot;
     CAGradientLayer *grad;
     ProgressBar *bar;
@@ -2217,9 +3138,11 @@ static const CGFloat kRankH = 228;
     menuDim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.62];
     [menuDim addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleMenu)]];
     [menuV addSubview:menuDim];
+    podB = [self menuItem:IconWheel action:@selector(podTap)];
     shufB = [self menuItem:IconShuffle action:@selector(shufTap)];
     sleepB = [self menuItem:IconMoon action:@selector(sleepTap)];
     repB = [self menuItem:IconRepeat action:@selector(repTap)];
+    podL = [self menuLabel]; podL.text = @"iPod mode";
     shufL = [self menuLabel]; sleepL = [self menuLabel]; repL = [self menuLabel];
     [self.view bringSubviewToFront:menuB];
     menuDot = [UIView new];
@@ -2265,6 +3188,7 @@ static const CGFloat kRankH = 228;
     SetIcon(playB, e.isPlaying ? IconPause : IconPlay);
 
     // menu state
+    [self styleItem:podB on:NO];
     [self styleItem:shufB on:e.shuffleOn];
     [self styleItem:sleepB on:e.sleepMin > 0];
     [self styleItem:repB on:e.repeatMode > 0];
@@ -2351,11 +3275,11 @@ static const CGFloat kRankH = 228;
     // menu items stack upwards from the toggle button
     menuV.frame = self.view.bounds;
     menuDim.frame = menuV.bounds;
-    NSArray<UIButton *> *btns = @[shufB, sleepB, repB];
-    NSArray<UILabel *> *labs = @[shufL, sleepL, repL];
+    NSArray<UIButton *> *btns = @[podB, shufB, sleepB, repB];
+    NSArray<UILabel *> *labs = @[podL, shufL, sleepL, repL];
     CGFloat tcy = CGRectGetMidY(menuB.frame), bx = CGRectGetMinX(menuB.frame);
-    for (NSInteger i = 0; i < 3; i++) {
-        CGFloat cyi = tcy - (3 - i) * 60;
+    for (NSInteger i = 0; i < 4; i++) {
+        CGFloat cyi = tcy - (4 - i) * 60;
         PlaceBtn(btns[i], CGRectMake(bx, cyi - 22, 44, 44), 11);
         labs[i].frame = CGRectMake(bx - 14 - 240, cyi - 15, 240, 30);
     }
@@ -2369,20 +3293,20 @@ static const CGFloat kRankH = 228;
     SetIcon(menuB, menuOpen ? IconChevDown : IconChevUp);
     menuB.backgroundColor = menuOpen ? WHITEA(0.45) : WHITEA(0.18);
     menuDot.hidden = menuOpen || !(e.shuffleOn || e.sleepMin > 0 || e.repeatMode > 0);
-    NSArray<UIButton *> *btns = @[shufB, sleepB, repB];
-    NSArray<UILabel *> *labs = @[shufL, sleepL, repL];
+    NSArray<UIButton *> *btns = @[podB, shufB, sleepB, repB];
+    NSArray<UILabel *> *labs = @[podL, shufL, sleepL, repL];
     if (menuOpen) {
         menuV.hidden = NO;
         menuDim.alpha = 0;
-        for (NSInteger i = 0; i < 3; i++) {
+        for (NSInteger i = 0; i < 4; i++) {
             btns[i].alpha = 0; labs[i].alpha = 0;
             btns[i].transform = CGAffineTransformMakeTranslation(0, 28);
             labs[i].transform = CGAffineTransformMakeTranslation(0, 28);
         }
         [UIView animateWithDuration:0.25 animations:^{ self->menuDim.alpha = 1; }];
-        for (NSInteger i = 0; i < 3; i++) {
+        for (NSInteger i = 0; i < 4; i++) {
             UIButton *b = btns[i]; UILabel *l = labs[i];
-            [UIView animateWithDuration:0.5 delay:(2 - i) * 0.045 usingSpringWithDamping:0.78 initialSpringVelocity:0.5 options:0 animations:^{
+            [UIView animateWithDuration:0.5 delay:(3 - i) * 0.045 usingSpringWithDamping:0.78 initialSpringVelocity:0.5 options:0 animations:^{
                 b.alpha = 1; l.alpha = 1;
                 b.transform = CGAffineTransformIdentity; l.transform = CGAffineTransformIdentity;
             } completion:nil];
@@ -2390,7 +3314,7 @@ static const CGFloat kRankH = 228;
     } else {
         [UIView animateWithDuration:0.2 animations:^{
             self->menuDim.alpha = 0;
-            for (NSInteger i = 0; i < 3; i++) {
+            for (NSInteger i = 0; i < 4; i++) {
                 btns[i].alpha = 0; labs[i].alpha = 0;
                 btns[i].transform = CGAffineTransformMakeTranslation(0, 16);
                 labs[i].transform = CGAffineTransformMakeTranslation(0, 16);
@@ -2399,6 +3323,13 @@ static const CGFloat kRankH = 228;
             if (!self->menuOpen) self->menuV.hidden = YES;
         }];
     }
+}
+
+- (void)podTap {
+    if (menuOpen) [self toggleMenu];
+    IPodVC *v = [IPodVC new];
+    v.modalPresentationStyle = UIModalPresentationFullScreen;
+    [self presentViewController:v animated:YES completion:nil];
 }
 
 - (void)close {
