@@ -1,22 +1,19 @@
-POCKET PLAYER v7 - iPod mode
+POCKET PLAYER v8
 
-Open: Player > button next to the heart > "iPod mode".
-Close: chevron at the top.
+Player style (new Settings page: Home > icon at the top right)
+- Default: the standard media control.
+- iPod: REPLACES the media control. Tapping the mini player / Play opens the iPod (opens on Now Playing,
+  MENU goes to the main menu). The old "iPod mode" menu item inside the player was removed.
+- iPod settings on the same page: Theme (Silver/Black), Click sound, Haptics.
 
-Click wheel
-- Rotate your finger around the ring: scroll lists (fast rotation = bigger steps on long lists).
-- Centre button: select / (Now Playing) toggle scrub mode. MENU: back.
-- Left / right: previous / next song (hold = seek). Bottom: play / pause.
-- Now Playing: rotate = volume, centre then rotate = scrub through the song.
+iPod screen
+- Full screen like the reference: silver gradient background, wide grey-framed LCD, big click wheel,
+  title on the left, blue play/pause indicator + battery on the right.
 
-Screens: Music (Recently Played, Most Played, Favorites, Artists, Albums, Songs), Shuffle Songs,
-Settings (Shuffle, Repeat, Sleep Timer, Clicker Sound, Haptics, Theme Silver/Black), Now Playing.
-
-Feel: every wheel step plays a short click (generated in the app) and fires a haptic tick on iPhones
-that have a Taptic Engine (iPhone 7 and newer; the iPhone 6 has none, Settings shows "Not supported").
-The click uses system sounds, so the silent switch mutes it.
-
-Also in this version: album tags are read (the first launch after updating re-reads tags once).
+Cover Flow (iPod main menu > Cover Flow)
+- Wheel moves between albums, centre button opens the album's songs (a single song plays right away).
+- Safe for big libraries: only ~9 covers exist at once and are recycled, covers are small thumbnails loaded
+  a moment after the wheel stops, and the image cache is capped at 20 MB.
 
 Build: upload ALL files (main.m, Info.plist, LaunchScreen.storyboard, AppIcon*.png,
 .github/workflows/build.yml) to GitHub, run Actions, install the new .ipa in Filza.
